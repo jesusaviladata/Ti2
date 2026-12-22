@@ -21,8 +21,7 @@ from app.repositories.cleanup_repository import tenant_uuid
 # Firma de una propiedad. Se exige completa aunque solo se limpien algunos objetivos.
 SIGNATURE_FOLDERS = ["Log", "LogSec", "LogsRadian", "Respuesta"]
 SIGNATURE_FILES = ["BD_log.txt"]
-# "Respuesta" puede guardar acuses de la autoridad fiscal: solo se limpia si se elige.
-DEFAULT_TARGETS = ["Log", "LogSec", "LogsRadian", "BD_log.txt"]
+DEFAULT_TARGETS = [*SIGNATURE_FOLDERS, *SIGNATURE_FILES]
 DEFAULT_MIN_AGE_DAYS = 30
 RECENTLY_CLEANED_DAYS = 7
 MIN_AGENT_VERSION = (0, 5, 7)

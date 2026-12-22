@@ -6,7 +6,7 @@
 ## Limpieza más segura
 
 - **Conserva archivos recientes.** Por defecto no toca los de los últimos 30 días. El número se cambia en el panel.
-- **`Respuesta` queda fuera por defecto**, porque puede guardar acuses fiscales. Se activa en el panel.
+- **Se elige qué limpiar.** Por defecto, los cinco objetivos: Log, LogSec, LogsRadian, Respuesta y BD_log.txt.
 - **Una propiedad necesita al menos dos objetivos de Ipsofactu en `core`, en cualquier nivel.** Antes, una carpeta directa bajo la raíz se aceptaba solo por tener `core`. Las dudosas se informan y no se limpian.
 
 ## Lista de propiedades guardada

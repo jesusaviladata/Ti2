@@ -200,8 +200,8 @@ async def test_cleanup_uses_only_the_saved_validated_server_configuration():
 
     payload = commands.calls[0]["payload"]
     assert payload["root"] == "D:\\Ipsofactu"
-    # Por defecto conserva 30 días y no toca Respuesta, aunque sirva para reconocer la propiedad.
-    assert payload["targetFolders"] == ["Log", "LogSec", "LogsRadian"] and payload["targetFiles"] == ["BD_log.txt"]
+    # Por defecto conserva 30 días y limpia los cinco objetivos.
+    assert payload["targetFolders"] == ["Log", "LogSec", "LogsRadian", "Respuesta"] and payload["targetFiles"] == ["BD_log.txt"]
     assert payload["minAgeDays"] == 30 and "Respuesta" in payload["signatureFolders"]
 
 

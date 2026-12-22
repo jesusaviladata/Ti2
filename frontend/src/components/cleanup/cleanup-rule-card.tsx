@@ -5,7 +5,7 @@ import { Loader2 } from "lucide-react";
 import { useSaveCleanupSettings } from "@/hooks/useAgentCleanup";
 import type { AgentCleanupSettings } from "@/types/agent";
 
-const TARGETS = ["Log", "LogSec", "LogsRadian", "BD_log.txt", "Respuesta"];
+const TARGETS = ["Log", "LogSec", "LogsRadian", "Respuesta", "BD_log.txt"];
 const DAYS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"];
 const ZONES = [
   ["America/Mexico_City", "Ciudad de México"],
@@ -70,9 +70,6 @@ export function CleanupRuleCard({ agentId, settings, locked }: { agentId: string
               </label>
             ))}
           </div>
-          <p className={targets.includes("Respuesta") ? "mt-2 text-xs leading-relaxed text-amber-300" : "mt-2 text-xs leading-relaxed text-crema/55"}>
-            Respuesta puede guardar acuses fiscales. Actívela solo si confirmó que no se necesitan.
-          </p>
         </div>
 
         <div className="border-t border-musgo/20 pt-4">
