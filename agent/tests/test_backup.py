@@ -8,7 +8,6 @@ from agent.data_express_agent.backup import (
     BackupError,
     BackupExecutor,
     backup_member_name,
-    daily_archive_path,
 )
 
 
@@ -54,7 +53,7 @@ def test_preflight_rejects_backup_before_sql_when_critical_reserve_would_be_inva
             {"id": "sql-main", "label": "SQL", "backupRoot": str(tmp_path)},
         ),
         connect=lambda _profile: connection,
-        disk_usage=lambda _root: type("Usage", (), {"free": 150})(),
+        disk_usage=lambda _root: type("Usage", (), {"free": 105})(),
     )
 
     with pytest.raises(BackupError) as rejected:
@@ -160,12 +159,6 @@ def test_daily_visible_names_do_not_include_run_id(tmp_path: Path):
     assert backup_member_name("Ipsofactu", "2026-08-20", "differential") == (
         "Ipsofactu_2026-08-20_DIF.bak"
     )
-    assert daily_archive_path(tmp_path, "2026-08-20", "full") == (
-        tmp_path / "2026-08-20" / "Backup_2026-08-20.zip"
-    )
-    assert daily_archive_path(tmp_path, "2026-08-20", "differential") == (
-        tmp_path / "2026-08-20" / "DIFERENCIAL" / "Backup_2026-08-20.zip"
-    )
 
 
 def test_retry_delivery_accepts_legacy_full_folder(tmp_path: Path):
@@ -202,25 +195,6 @@ def test_retry_delivery_accepts_legacy_full_folder(tmp_path: Path):
     assert seen["type_folder"] == "FULL"
 
 
-def test_atomic_archive_keeps_previous_daily_zip_if_replacement_fails(tmp_path: Path):
-    final_path = tmp_path / "Backup_2026-08-20.zip"
-    with zipfile.ZipFile(final_path, "w") as archive:
-        archive.writestr("previous.bak", b"previous valid backup")
-        archive.writestr("manifest.json", "{}")
-    previous_hash = hashlib.sha256(final_path.read_bytes()).hexdigest()
-
-    with pytest.raises(FileNotFoundError):
-        BackupExecutor._build_archive_atomically(
-            [tmp_path / "missing.bak"],
-            final_path,
-            {"version": 1},
-            "new-run",
-        )
-
-    assert hashlib.sha256(final_path.read_bytes()).hexdigest() == previous_hash
-    assert not list(tmp_path.glob("*.tmp"))
-
-
 def test_direct_backup_writes_validated_bak_without_zip_or_local_work(tmp_path: Path):
     connection = _SuccessfulConnection()
     destination_root = tmp_path / "remote-share"
@@ -233,6 +207,7 @@ def test_direct_backup_writes_validated_bak_without_zip_or_local_work(tmp_path: 
         now=lambda: __import__("datetime").datetime(2026, 8, 20, 12, 0, 0),
         disk_usage=lambda _root: type("Usage", (), {"free": 10_000, "total": 20_000})(),
         size_history={"Ipsofactu": 100},
+        server_name="SRV132",
     )
 
     def create_backup(_connection, _database, _backup_type, path, **kwargs):
@@ -255,7 +230,7 @@ def test_direct_backup_writes_validated_bak_without_zip_or_local_work(tmp_path: 
         allow_local_direct_path=True,
     )
 
-    final_path = destination_root / "2026-08-20" / "Ipsofactu_2026-08-20.bak"
+    final_path = destination_root / "SRV132" / "2026-08-20" / "Ipsofactu_2026-08-20.bak"
     assert final_path.read_bytes() == b"validated direct backup"
     assert result["deliveryMode"] == "direct"
     assert result["transfer"]["type"] == "smb_direct"
@@ -266,7 +241,7 @@ def test_direct_backup_writes_validated_bak_without_zip_or_local_work(tmp_path: 
 
 def test_direct_backup_rejects_existing_final_artifact(tmp_path: Path):
     destination_root = tmp_path / "remote-share"
-    dated = destination_root / "2026-08-20"
+    dated = destination_root / "SRV132" / "2026-08-20"
     dated.mkdir(parents=True)
     (dated / "Ipsofactu_2026-08-20.bak").write_bytes(b"previous")
     executor = BackupExecutor(
@@ -278,6 +253,7 @@ def test_direct_backup_rejects_existing_final_artifact(tmp_path: Path):
         now=lambda: __import__("datetime").datetime(2026, 8, 20, 12, 0, 0),
         disk_usage=lambda _root: type("Usage", (), {"free": 10_000, "total": 20_000})(),
         size_history={"Ipsofactu": 100},
+        server_name="SRV132",
     )
 
     with pytest.raises(BackupError) as rejected:

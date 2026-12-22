@@ -66,10 +66,11 @@ function deliveryLabel(job: AgentJob | undefined, records: BackupRecord[], direc
   }
   if (direct && job?.phase === "checking_destination") return "Comprobando destino";
   if (direct) return records.every((item) => item.status === "completed") ? "Registrando respaldo directo" : "Se publica al validar cada .BAK";
-  if (job?.phase === "transferring") return "Enviando ZIP";
+  if (job?.phase === "transferring") return `Enviando ZIP ${Math.min((job.processedUnits ?? 0) + 1, Math.max(1, records.length))} de ${Math.max(1, records.length)}`;
+  if (job?.phase === "delivered") return `${job.processedUnits ?? 0} de ${Math.max(1, records.length)} bases procesadas`;
   if (job?.phase === "archive_ready") return "ZIP validado";
   if (job?.phase === "compressing") return "Creando ZIP";
-  return records.every((item) => item.status === "completed") ? "Preparando ZIP en segundo plano" : "Comienza al validar los .BAK";
+  return records.every((item) => item.status === "completed") ? "Terminando la entrega" : "Cada base se envía al validar su .BAK";
 }
 
 function BackupRunRow({ status }: { status: BackupRecord }) {

@@ -1,4 +1,4 @@
 """Data Express Agent para Windows Server."""
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"
 

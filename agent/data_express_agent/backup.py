@@ -1,25 +1,38 @@
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
+import logging
 import os
-import posixpath
+import platform
 import re
 import shutil
 import threading
 import time
 import zipfile
-import io
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .delivery import (
+    DeliveryError,
+    FolderTarget,
+    Throttle,
+    copy_file,
+    normalize_host_key_sha256 as _normalize_host_key_sha256,  # noqa: F401 - API histórica
+    open_target,
+    safe_server_name,
+    stream_zip,
+)
+
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _CLEANUP_MARKER = ".dataexpress-cleanup-ready.json"
+_SIZE_HISTORY = ".dataexpress-backup-sizes.json"
+_DELIVERY_ATTEMPTS = 3
+_LOGGER = logging.getLogger(__name__)
 _BACKUP_TYPE_FOLDERS = {
     "full": "FULL",
     "differential": "DIFERENCIAL",
@@ -67,15 +80,12 @@ def backup_member_name(database: str, date_text: str, backup_type: str) -> str:
     return f"{safe_database}_{date_text}{suffix}{extension}"
 
 
-def daily_archive_path(root: Path, date_text: str, backup_type: str) -> Path:
-    try:
-        folder = _BACKUP_TYPE_FOLDERS[backup_type]
-    except KeyError as exc:
-        raise BackupError("BACKUP_TYPE_INVALID", "El tipo de backup no es valido") from exc
-    dated_root = root / date_text
-    if backup_type == "full":
-        return dated_root / f"Backup_{date_text}.zip"
-    return dated_root / folder / f"Backup_{date_text}.zip"
+def archive_name(database: str, date_text: str, time_text: str, backup_type: str) -> str:
+    """Nombre del ZIP de una base: ``Base_2026-12-22_020000_DIF.zip``."""
+    suffix = {"full": "", "differential": "_DIF", "log": "_LOG"}.get(backup_type)
+    if suffix is None:
+        raise BackupError("BACKUP_TYPE_INVALID", "El tipo de backup no es valido")
+    return f"{_safe_database_name(database)}_{date_text}_{time_text}{suffix}.zip"
 
 
 def _transfer_type_folder(backup_type: str) -> str | None:
@@ -123,12 +133,14 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _normalize_host_key_sha256(value: str) -> str:
-    """Accept both OpenSSH's display form and padded Base64 configuration."""
-    fingerprint = value.strip()
-    if fingerprint.lower().startswith("sha256:"):
-        fingerprint = fingerprint[7:]
-    return fingerprint.rstrip("=")
+def _notify(progress: ProgressCallback | None, value: dict[str, Any]) -> None:
+    """Informa al panel. Si el panel no responde, el respaldo en curso continúa."""
+    if progress is None:
+        return
+    try:
+        progress(value)
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.warning("No se pudo informar el avance %s: %s", value.get("phase"), type(exc).__name__)
 
 
 def _remove_work_files(files: list[Path], work_dir: Path) -> dict[str, Any]:
@@ -218,6 +230,8 @@ class BackupExecutor:
         cleanup_submit: Callable[[list[Path], Path], dict[str, Any]] | None = None,
         disk_usage: Callable[[str | Path], Any] = shutil.disk_usage,
         size_history: dict[str, int] | None = None,
+        server_name: str | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ):
         self.sql_profiles = sql_profiles
         self.destination_profiles = destination_profiles
@@ -226,6 +240,8 @@ class BackupExecutor:
         self._cleanup_submit = cleanup_submit
         self.disk_usage = disk_usage
         self.size_history = size_history or {}
+        self.server_name = safe_server_name(server_name or platform.node())
+        self._sleep = sleep
 
     def _allocated_database_bytes(
         self, connection: Any, databases: list[str]
@@ -314,47 +330,6 @@ class BackupExecutor:
             "databases": [str(row[0]) for row in rows],
         }
 
-    @staticmethod
-    def _build_archive_atomically(
-        files: list[Path],
-        final_path: Path,
-        manifest: dict[str, Any],
-        run_id: str,
-    ) -> None:
-        temporary = final_path.with_name(f".{final_path.name}.{run_id}.tmp")
-        try:
-            with zipfile.ZipFile(
-                temporary,
-                "w",
-                compression=zipfile.ZIP_DEFLATED,
-                compresslevel=1,
-                allowZip64=True,
-            ) as archive:
-                for file_path in files:
-                    archive.write(file_path, arcname=file_path.name)
-                archive.writestr(
-                    "manifest.json",
-                    json.dumps(
-                        manifest,
-                        ensure_ascii=False,
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ),
-                )
-            with zipfile.ZipFile(temporary, "r") as archive:
-                if archive.testzip() is not None:
-                    raise BackupError(
-                        "ZIP_INTEGRITY_FAILED",
-                        "El ZIP generado no supero la validacion",
-                    )
-                if "manifest.json" not in archive.namelist():
-                    raise BackupError(
-                        "ZIP_MANIFEST_MISSING", "El ZIP no contiene su manifiesto"
-                    )
-            os.replace(temporary, final_path)
-        finally:
-            temporary.unlink(missing_ok=True)
-
     def run_batch(
         self,
         payload: dict[str, Any],
@@ -399,203 +374,298 @@ class BackupExecutor:
                 allow_local_path=allow_local_direct_path,
             )
 
-        configured_root = Path(str(profile.get("backupRoot") or "D:\\"))
-        if not configured_root.is_absolute():
-            raise BackupError("BACKUP_ROOT_INVALID", "La raiz de backup debe ser absoluta")
-        try:
-            with self._connect(profile) as connection:
-                preflight = self._preflight_space(
-                    connection, databases, configured_root, payload
-                )
-        except BackupError:
-            raise
-        except Exception as exc:
-            raise BackupError(
-                "BACKUP_SPACE_CHECK_FAILED",
-                "No fue posible estimar el espacio requerido para el backup",
-            ) from exc
-        self._resume_pending_cleanups(configured_root)
-        date_text = self.now().strftime("%Y-%m-%d")
-        dated_dir = configured_root / date_text
-        zip_path = daily_archive_path(configured_root, date_text, backup_type)
-        try:
-            zip_path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise BackupError("BACKUP_DIRECTORY_FAILED", "No fue posible crear la carpeta diaria") from exc
+        return self._run_sequential_batch(
+            payload,
+            profile=profile,
+            destination=(
+                _profile(self.destination_profiles, destination_profile_id, "destination")
+                if destination_profile_id
+                else None
+            ),
+            databases=databases,
+            backup_type=backup_type,
+            progress=progress,
+        )
 
-        run_id = str(payload.get("runId") or self.now().strftime("%Y%m%d%H%M%S"))
+    def _open_target(self, destination: dict[str, Any]):
+        return open_target(destination)
+
+    def _load_sizes(self, root: Path) -> dict[str, int]:
+        try:
+            data = json.loads((root / _SIZE_HISTORY).read_text(encoding="utf-8"))
+            return {str(key): int(value) for key, value in data.items()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}
+
+    def _save_size(self, root: Path, key: str, size: int) -> None:
+        sizes = self._load_sizes(root)
+        sizes[key] = size
+        temporary = root / f"{_SIZE_HISTORY}.tmp"
+        try:
+            temporary.write_text(json.dumps(sizes, sort_keys=True), encoding="utf-8")
+            os.replace(temporary, root / _SIZE_HISTORY)
+        except OSError:
+            return
+
+    def _require_free_space(self, root: Path, needed: int, payload: dict[str, Any], database: str) -> None:
+        thresholds = payload.get("storageThresholds") or {}
+        reserve = int(thresholds.get("criticalFreeBytes") or 10 * 1024**3)
+        free = int(self.disk_usage(root).free)
+        if free - needed < reserve:
+            raise BackupError(
+                "BACKUP_SPACE_INSUFFICIENT",
+                f"Espacio insuficiente para respaldar {database} "
+                f"(libre={free}, necesario={needed}, reserva={reserve}, volumen={root.anchor or root})",
+            )
+
+    def _estimate_bytes(
+        self, connection: Any, database: str, backup_type: str, sizes: dict[str, int]
+    ) -> int:
+        allocated = int(self._allocated_database_bytes(connection, [database]).get(database, 0))
+        previous = int(sizes.get(f"{backup_type}:{database}", 0))
+        if previous and allocated:
+            # Tamaño real del último .bak (ya comprimido) más 50 % de margen por crecimiento.
+            return min(allocated, previous * 3 // 2)
+        estimate = allocated or previous or int(self.size_history.get(database, 0))
+        if estimate <= 0:
+            raise BackupError(
+                "BACKUP_SPACE_ESTIMATE_FAILED",
+                f"No fue posible calcular de forma segura el espacio requerido para: {database}",
+            )
+        return estimate
+
+    def _delete_source(self, source: Path) -> bool:
+        for wait in (0, 1, 3):
+            if wait:
+                self._sleep(wait)
+            try:
+                source.unlink(missing_ok=True)
+                return True
+            except OSError:
+                continue
+        # Bloqueado: queda marcado y se borra al iniciar el siguiente respaldo.
+        marker = source.parent / _CLEANUP_MARKER
+        try:
+            names = json.loads(marker.read_text(encoding="utf-8")).get("files", []) if marker.exists() else []
+            marker.write_text(json.dumps({"files": sorted({*names, source.name})}), encoding="utf-8")
+        except (OSError, ValueError):
+            _LOGGER.warning("No se pudo marcar para borrado %s", source.name)
+        return False
+
+    @staticmethod
+    def _remove_empty_work(work_dir: Path) -> None:
+        for folder in (work_dir, work_dir.parent, work_dir.parent.parent):
+            try:
+                folder.rmdir()
+            except OSError:
+                return
+
+    def _deliver(
+        self,
+        source: Path,
+        *,
+        destination: dict[str, Any] | None,
+        local_root: Path,
+        database: str,
+        date_text: str,
+        time_text: str,
+        backup_type: str,
+        source_sha256: str,
+        manifest: dict[str, Any],
+        on_percent: Callable[[int], None],
+    ) -> dict[str, Any]:
+        type_folder = _transfer_type_folder(backup_type)
+        parts = ([self.server_name] if destination else []) + [date_text]
+        if type_folder:
+            parts.append(type_folder)
+        for attempt in range(1, _DELIVERY_ATTEMPTS + 1):
+            target = None
+            try:
+                target = self._open_target(destination) if destination else FolderTarget(local_root, "local")
+                return stream_zip(
+                    target,
+                    folder=target.path(*parts),
+                    zip_name=archive_name(database, date_text, time_text, backup_type),
+                    source=source,
+                    source_sha256=source_sha256,
+                    manifest=manifest,
+                    progress=Throttle(on_percent),
+                )
+            except DeliveryError as exc:
+                if exc.code != "TRANSFER_VERIFY_FAILED" or attempt == _DELIVERY_ATTEMPTS:
+                    raise BackupError(exc.code, str(exc)) from exc
+            except Exception as exc:  # noqa: BLE001 - red, SFTP o disco del destino
+                if attempt == _DELIVERY_ATTEMPTS:
+                    detail = _diagnostic_error_message(exc) or type(exc).__name__
+                    raise BackupError(
+                        "DELIVERY_FAILED", f"No se pudo entregar {database} en el destino: {detail}"
+                    ) from exc
+            finally:
+                if target is not None:
+                    try:
+                        target.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            self._sleep(10 * attempt)
+        raise AssertionError("inalcanzable")
+
+    def _run_sequential_batch(
+        self,
+        payload: dict[str, Any],
+        *,
+        profile: dict[str, Any],
+        destination: dict[str, Any] | None,
+        databases: list[str],
+        backup_type: str,
+        progress: ProgressCallback | None,
+    ) -> dict[str, Any]:
+        """Respalda, entrega y libera una base antes de empezar la siguiente.
+
+        En el servidor solo existe el ``.bak`` de la base en turno. El ZIP se crea en
+        el destino. El ``.bak`` se borra únicamente cuando el ZIP quedó verificado; si
+        la entrega falla se conserva para reintentar y se continúa con las demás.
+        """
+        root = Path(str(profile.get("backupRoot") or "D:\\"))
+        if not root.is_absolute():
+            raise BackupError("BACKUP_ROOT_INVALID", "La raiz de backup debe ser absoluta")
+        started = self.now()
+        date_text = started.strftime("%Y-%m-%d")
+        time_text = started.strftime("%H%M%S")
+        run_id = str(payload.get("runId") or started.strftime("%Y%m%d%H%M%S"))
         if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", run_id):
             raise BackupError("RUN_ID_INVALID", "El identificador de ejecucion no es valido")
-        work_dir = dated_dir / ".work" / run_id
+        self._resume_pending_cleanups(root)
+        work_dir = root / date_text / ".work" / run_id
         try:
             work_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise BackupError(
-                "BACKUP_WORK_DIRECTORY_FAILED",
-                "No fue posible crear el espacio temporal del backup",
+                "BACKUP_WORK_DIRECTORY_FAILED", "No fue posible crear el espacio temporal del backup"
             ) from exc
-        files: list[Path] = []
-        database_results: list[dict[str, Any]] = []
-        try:
-            with self._connect(profile) as connection:
-                for index, database in enumerate(databases, start=1):
-                    if progress:
-                        progress(
-                            {
-                                "phase": "creating_bak",
-                                "processedUnits": index - 1,
-                                "totalUnits": len(databases),
-                                "foundCount": len(files),
-                                "database": database,
-                            }
-                        )
-                    file_path = work_dir / backup_member_name(
-                        database, date_text, backup_type
+
+        origin = dict(payload.get("origin") or {})
+        sizes = self._load_sizes(root)
+        results: list[dict[str, Any]] = []
+        failures: list[dict[str, Any]] = []
+        first_error: BackupError | None = None
+
+        def report(phase: str, index: int, database: str | None = None, details: dict | None = None) -> None:
+            value: dict[str, Any] = {
+                "phase": phase,
+                "processedUnits": index,
+                "totalUnits": len(databases),
+                "foundCount": len(results),
+            }
+            if database:
+                value["database"] = database
+            if details:
+                value["details"] = details
+            _notify(progress, value)
+
+        for index, database in enumerate(databases, start=1):
+            source = work_dir / backup_member_name(database, date_text, backup_type)
+            detail: dict[str, Any] | None = None
+            try:
+                with self._connect(profile) as connection:
+                    self._require_free_space(
+                        root, self._estimate_bytes(connection, database, backup_type, sizes), payload, database
                     )
-                    verification_method = self._backup_database(
+                    report("creating_bak", index - 1, database)
+                    method = self._backup_database(
                         connection,
                         database,
                         backup_type,
-                        file_path,
-                        phase=(
-                            lambda current_phase, database=database, index=index: progress(
-                                {
-                                    "phase": current_phase,
-                                    "processedUnits": index - 1,
-                                    "totalUnits": len(databases),
-                                    "foundCount": len(files),
-                                    "database": database,
-                                }
-                            )
-                            if progress
-                            else None
-                        ),
+                        source,
+                        compression=True,
+                        phase=lambda current, index=index, database=database: report(current, index - 1, database),
                     )
-                    if not _wait_for_backup_file(file_path):
-                        raise BackupError(
-                            "BACKUP_FILE_MISSING",
-                            f"SQL Server no dejo un archivo valido para {database}",
-                        )
-                    files.append(file_path)
-                    database_results.append(
-                        {
-                            "databaseName": database,
-                            "fileName": file_path.name,
-                            "fileSizeBytes": file_path.stat().st_size,
-                            "fileSha256": _sha256(file_path),
-                            "verified": True,
-                            "verificationMethod": verification_method,
-                        }
+                if not _wait_for_backup_file(source):
+                    raise BackupError(
+                        "BACKUP_FILE_MISSING", f"SQL Server no dejo un archivo valido para {database}"
                     )
-                    if progress:
-                        progress(
-                            {
-                                "phase": "backup_ready",
-                                "processedUnits": index,
-                                "totalUnits": len(databases),
-                                "foundCount": len(files),
-                                "database": database,
-                                "details": database_results[-1],
-                            }
-                        )
-        except BackupError:
-            raise
-        except Exception as exc:
-            detail = _diagnostic_error_message(exc)
-            message = "SQL Server no pudo completar el backup"
-            if detail:
-                message = f"{message}: {detail}"
-            raise BackupError("BACKUP_DATABASE_FAILED", message) from exc
-
-        if progress:
-            progress(
-                {
-                    "phase": "compressing",
-                    "processedUnits": len(databases),
-                    "totalUnits": len(databases),
-                    "foundCount": len(files),
+                detail = {
+                    "databaseName": database,
+                    "fileName": source.name,
+                    "fileSizeBytes": source.stat().st_size,
+                    "fileSha256": _sha256(source),
+                    "verified": True,
+                    "verificationMethod": method,
                 }
-            )
-        manifest = {
-            "version": 1,
-            "runId": run_id,
-            "createdAt": self.now().isoformat(),
-            "backupType": backup_type,
-            "origin": dict(payload.get("origin") or {}),
-            "databases": database_results,
-        }
-        try:
-            self._build_archive_atomically(files, zip_path, manifest, run_id)
-        except BackupError:
-            raise
-        except (OSError, zipfile.BadZipFile) as exc:
-            raise BackupError("ZIP_CREATION_FAILED", "No fue posible crear el ZIP diario") from exc
-
-        zip_size = zip_path.stat().st_size
-        zip_sha256 = _sha256(zip_path)
-        if progress:
-            progress(
-                {
-                    "phase": "archive_ready",
-                    "processedUnits": len(databases),
-                    "totalUnits": len(databases),
-                    "foundCount": len(files),
-                    "details": {
-                        "zipPath": str(zip_path),
-                        "zipSizeBytes": zip_size,
-                        "zipSha256": zip_sha256,
+                self._save_size(root, f"{backup_type}:{database}", detail["fileSizeBytes"])
+                report("backup_ready", index - 1, database, detail)
+                if destination is None:
+                    # Destino en el mismo servidor: aquí sí convive el ZIP con este .bak.
+                    self._require_free_space(root, detail["fileSizeBytes"], payload, database)
+                report("transferring", index - 1, database, {"percent": 0})
+                transfer = self._deliver(
+                    source,
+                    destination=destination,
+                    local_root=root,
+                    database=database,
+                    date_text=date_text,
+                    time_text=time_text,
+                    backup_type=backup_type,
+                    source_sha256=detail["fileSha256"],
+                    manifest={
+                        "version": 2,
+                        "runId": run_id,
+                        "createdAt": self.now().isoformat(),
+                        "backupType": backup_type,
+                        "server": self.server_name,
+                        "origin": origin,
+                        "databases": [detail],
                     },
-                }
-            )
-
-        transfer_result = {"type": "local", "path": str(zip_path), "verified": True}
-        if destination_profile_id:
-            destination = _profile(
-                self.destination_profiles, destination_profile_id, "destination"
-            )
-            if progress:
-                progress(
-                    {
-                        "phase": "transferring",
-                        "processedUnits": len(databases),
-                        "totalUnits": len(databases),
-                        "foundCount": len(files),
-                    }
+                    on_percent=lambda percent, index=index, database=database: report(
+                        "transferring", index - 1, database, {"percent": percent}
+                    ),
                 )
-            transfer_result = self._transfer(
-                zip_path,
-                destination,
-                date_text,
-                _transfer_type_folder(backup_type),
-            )
-
-        cleanup_result = self._schedule_cleanup(files, work_dir)
-
-        result = {
-            "runId": run_id,
-            "sqlProfileId": sql_profile_id,
-            "backupType": backup_type,
-            "folder": str(zip_path.parent),
-            "zipPath": str(zip_path),
-            "zipFileName": zip_path.name,
-            "zipSizeBytes": zip_size,
-            "zipSha256": zip_sha256,
-            "databases": database_results,
-            "transfer": transfer_result,
-            "localSourceCleanup": cleanup_result,
-            "storagePreflight": preflight,
-            "origin": manifest["origin"],
-        }
-        if progress:
-            progress(
-                {
-                    "phase": "completed",
-                    "processedUnits": len(databases),
-                    "totalUnits": len(databases),
-                    "foundCount": len(files),
+                released = self._delete_source(source)
+                results.append({**detail, "transfer": transfer, "sourceReleased": released})
+                report("delivered", index, database, {**detail, "transfer": transfer})
+            except Exception as exc:  # noqa: BLE001 - el fallo de una base no detiene a las demás
+                if isinstance(exc, BackupError):
+                    error = exc
+                else:
+                    text = _diagnostic_error_message(exc)
+                    error = BackupError(
+                        "BACKUP_DATABASE_FAILED",
+                        f"SQL Server no pudo completar el backup de {database}" + (f": {text}" if text else ""),
+                    )
+                first_error = first_error or error
+                failure: dict[str, Any] = {
+                    "databaseName": database,
+                    "code": error.code,
+                    "message": str(error)[:700],
+                    "stage": "delivery" if detail else "backup",
                 }
-            )
-        return result
+                if detail:
+                    failure.update(detail, sourcePath=str(source))
+                else:
+                    # Un .bak a medias o sin validar no sirve y ocupa espacio.
+                    self._delete_source(source)
+                failures.append(failure)
+                report("database_failed", index, database, failure)
+
+        self._remove_empty_work(work_dir)
+        if first_error is not None and not results and all(item["stage"] == "backup" for item in failures):
+            raise first_error
+        report("completed", len(databases))
+        transfers = [item["transfer"] for item in results]
+        return {
+            "runId": run_id,
+            "sqlProfileId": str(payload["sqlProfileId"]),
+            "backupType": backup_type,
+            "deliveryMode": "sequential",
+            "server": self.server_name,
+            "databases": results,
+            "failures": failures,
+            "zipSizeBytes": sum(item["sizeBytes"] for item in transfers),
+            "transfer": {
+                "type": str(destination.get("type")) if destination else "local",
+                "verified": not failures,
+            },
+            "origin": origin,
+        }
 
     def _run_direct_batch(
         self,
@@ -618,7 +688,7 @@ class BackupExecutor:
         if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", run_id):
             raise BackupError("RUN_ID_INVALID", "El identificador de ejecucion no es valido")
         date_text = self.now().strftime("%Y-%m-%d")
-        dated_dir = root / date_text
+        dated_dir = root / self.server_name / date_text
         if progress:
             progress(
                 {
@@ -795,6 +865,10 @@ class BackupExecutor:
             raise BackupError("DELIVERY_SOURCE_INVALID", "El ZIP no pertenece a la raíz de backup") from exc
         if not zip_path.is_file() or not expected_sha256 or _sha256(zip_path) != expected_sha256:
             raise BackupError("DELIVERY_SOURCE_CHANGED", "El ZIP local cambió o ya no está disponible")
+        if zip_path.suffix.lower() in {".bak", ".trn"}:
+            return self._retry_source(
+                zip_path, expected_sha256, payload, destination, configured_root, run_id, progress
+            )
         try:
             with zipfile.ZipFile(zip_path, "r") as archive:
                 if archive.testzip() is not None:
@@ -817,6 +891,79 @@ class BackupExecutor:
             "zipSha256": expected_sha256,
             "transfer": transfer,
             "localSourceCleanup": cleanup,
+        }
+
+    def _retry_source(
+        self,
+        source: Path,
+        source_sha256: str,
+        payload: dict[str, Any],
+        destination: dict[str, Any],
+        root: Path,
+        run_id: str,
+        progress: ProgressCallback | None,
+    ) -> dict[str, Any]:
+        database = _safe_database_name(str(payload.get("databaseName") or ""))
+        backup_type = str(payload.get("backupType") or "")
+        date_text = source.parent.parent.parent.name
+        if (
+            source.parent.name != run_id
+            or source.parent.parent.name != ".work"
+            or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_text)
+            or source.name != backup_member_name(database, date_text, backup_type)
+        ):
+            raise BackupError("DELIVERY_SOURCE_INVALID", "El .bak no corresponde a este respaldo")
+
+        def report(percent: int) -> None:
+            _notify(
+                progress,
+                {
+                    "phase": "transferring",
+                    "processedUnits": 0,
+                    "totalUnits": 1,
+                    "foundCount": 0,
+                    "database": database,
+                    "details": {"percent": percent},
+                },
+            )
+
+        report(0)
+        detail = {
+            "databaseName": database,
+            "fileName": source.name,
+            "fileSizeBytes": source.stat().st_size,
+            "fileSha256": source_sha256,
+            "verified": True,
+            "verificationMethod": "restore_verifyonly",
+        }
+        transfer = self._deliver(
+            source,
+            destination=destination,
+            local_root=root,
+            database=database,
+            date_text=date_text,
+            time_text=datetime.fromtimestamp(source.stat().st_mtime).strftime("%H%M%S"),
+            backup_type=backup_type,
+            source_sha256=source_sha256,
+            manifest={
+                "version": 2,
+                "runId": run_id,
+                "createdAt": self.now().isoformat(),
+                "backupType": backup_type,
+                "server": self.server_name,
+                "origin": dict(payload.get("origin") or {}),
+                "databases": [detail],
+            },
+            on_percent=report,
+        )
+        released = self._delete_source(source)
+        self._remove_empty_work(source.parent)
+        return {
+            "runId": run_id,
+            "deliveryMode": "sequential",
+            "databases": [{**detail, "transfer": transfer, "sourceReleased": released}],
+            "failures": [],
+            "transfer": transfer,
         }
 
     def _schedule_cleanup(self, files: list[Path], work_dir: Path) -> dict[str, Any]:
@@ -940,160 +1087,13 @@ class BackupExecutor:
         date_text: str,
         type_folder: str | None,
     ) -> dict[str, Any]:
-        destination_type = str(destination.get("type") or "").lower()
-        if destination_type == "smb":
-            return self._transfer_smb(zip_path, destination, date_text, type_folder)
-        if destination_type == "sftp":
-            return self._transfer_sftp(zip_path, destination, date_text, type_folder)
-        raise BackupError("DESTINATION_TYPE_INVALID", "El tipo de destino no esta soportado")
-
-    @staticmethod
-    def _transfer_smb(
-        zip_path: Path,
-        destination: dict[str, Any],
-        date_text: str,
-        type_folder: str | None,
-    ) -> dict[str, Any]:
-        root = Path(str(destination.get("path") or ""))
-        if not str(root).startswith(("\\\\", "//")):
-            raise BackupError("SMB_PATH_INVALID", "El destino SMB debe ser una ruta UNC")
-        target_dir = root / date_text
-        if type_folder:
-            target_dir /= type_folder
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / zip_path.name
-        partial = target.with_suffix(target.suffix + ".part")
-        shutil.copy2(zip_path, partial)
-        os.replace(partial, target)
-        if target.stat().st_size != zip_path.stat().st_size:
-            raise BackupError("TRANSFER_VERIFY_FAILED", "El archivo SMB no coincide en tamano")
-        if _sha256(target) != _sha256(zip_path):
-            raise BackupError("TRANSFER_VERIFY_FAILED", "El archivo SMB no coincide en contenido")
-        return {
-            "type": "smb",
-            "path": str(target),
-            "sizeBytes": target.stat().st_size,
-            "sha256": _sha256(target),
-            "verified": True,
-        }
-
-    @staticmethod
-    def _transfer_sftp(
-        zip_path: Path,
-        destination: dict[str, Any],
-        date_text: str,
-        type_folder: str | None,
-    ) -> dict[str, Any]:
+        """Envía un ZIP creado por una versión anterior sin reemplazar otro existente."""
         try:
-            import paramiko
-        except ImportError as exc:
-            raise BackupError("PARAMIKO_UNAVAILABLE", "El soporte SFTP no esta disponible") from exc
-        host = str(destination.get("host") or "").strip()
-        username = str(destination.get("username") or "").strip()
-        key_path = str(destination.get("privateKeyPath") or "").strip()
-        key_data = str(destination.get("privateKey") or "").strip()
-        remote_root = str(destination.get("path") or "").strip()
-        expected_fingerprint = _normalize_host_key_sha256(
-            str(destination.get("hostKeySha256") or "")
-        )
-        if not host or not username or (not key_path and not key_data) or not remote_root.startswith("/"):
-            raise BackupError("SFTP_PROFILE_INVALID", "El perfil SFTP esta incompleto")
-        client = paramiko.SSHClient()
-        client.load_system_host_keys()
-        if expected_fingerprint:
-            class PinnedHostKeyPolicy(paramiko.MissingHostKeyPolicy):
-                def missing_host_key(self, _client, _hostname, key):
-                    actual = base64.b64encode(
-                        hashlib.sha256(key.asbytes()).digest()
-                    ).decode("ascii").rstrip("=")
-                    if actual != expected_fingerprint:
-                        raise BackupError(
-                            "SFTP_HOST_KEY_MISMATCH",
-                            "La identidad del servidor SFTP no coincide",
-                        )
-
-            client.set_missing_host_key_policy(PinnedHostKeyPolicy())
-        else:
-            client.set_missing_host_key_policy(paramiko.RejectPolicy())
-        try:
-            connect_options = {
-                "hostname": host,
-                "port": int(destination.get("port") or 22),
-                "username": username,
-                "look_for_keys": False,
-                "allow_agent": False,
-                "timeout": 30,
-            }
-            if key_data:
-                password = str(destination.get("privateKeyPassphrase") or "") or None
-                parsed_key = None
-                for key_type in (
-                    paramiko.Ed25519Key,
-                    paramiko.RSAKey,
-                    paramiko.ECDSAKey,
-                ):
-                    try:
-                        parsed_key = key_type.from_private_key(
-                            io.StringIO(key_data), password=password
-                        )
-                        break
-                    except (paramiko.SSHException, ValueError):
-                        continue
-                if parsed_key is None:
-                    raise BackupError("SFTP_PRIVATE_KEY_INVALID", "La llave privada SFTP no es válida")
-                connect_options["pkey"] = parsed_key
-            else:
-                connect_options["key_filename"] = key_path
-            client.connect(
-                **connect_options,
-            )
-            host_key = client.get_transport().get_remote_server_key()
-            fingerprint = base64.b64encode(
-                hashlib.sha256(host_key.asbytes()).digest()
-            ).decode("ascii").rstrip("=")
-            if expected_fingerprint and fingerprint != expected_fingerprint:
-                raise BackupError("SFTP_HOST_KEY_MISMATCH", "La identidad del servidor SFTP no coincide")
-            sftp = client.open_sftp()
-            remote_dir = posixpath.join(remote_root.rstrip("/"), date_text)
-            if type_folder:
-                remote_dir = posixpath.join(remote_dir, type_folder)
-            current = ""
-            for part in remote_dir.split("/"):
-                if not part:
-                    continue
-                current += "/" + part
-                try:
-                    sftp.stat(current)
-                except OSError:
-                    sftp.mkdir(current)
-            remote_path = posixpath.join(remote_dir, zip_path.name)
-            partial = remote_path + ".part"
-            sftp.put(str(zip_path), partial, confirm=True)
+            target = self._open_target(destination)
             try:
-                sftp.posix_rename(partial, remote_path)
-            except OSError:
-                sftp.rename(partial, remote_path)
-            remote_size = int(sftp.stat(remote_path).st_size)
-            if remote_size != zip_path.stat().st_size:
-                raise BackupError("TRANSFER_VERIFY_FAILED", "El archivo SFTP no coincide en tamano")
-            remote_digest = hashlib.sha256()
-            with sftp.open(remote_path, "rb") as remote_stream:
-                for chunk in iter(lambda: remote_stream.read(1024 * 1024), b""):
-                    remote_digest.update(chunk)
-            remote_sha256 = remote_digest.hexdigest()
-            if remote_sha256 != _sha256(zip_path):
-                raise BackupError("TRANSFER_VERIFY_FAILED", "El archivo SFTP no coincide en contenido")
-            sftp.close()
-            return {
-                "type": "sftp",
-                "path": remote_path,
-                "sizeBytes": remote_size,
-                "sha256": remote_sha256,
-                "verified": True,
-            }
-        except BackupError:
-            raise
-        except Exception as exc:
-            raise BackupError("SFTP_TRANSFER_FAILED", "No fue posible transferir el ZIP por SFTP") from exc
-        finally:
-            client.close()
+                parts = [self.server_name, date_text] + ([type_folder] if type_folder else [])
+                return copy_file(target, folder=target.path(*parts), source=zip_path)
+            finally:
+                target.close()
+        except DeliveryError as exc:
+            raise BackupError(exc.code, str(exc)) from exc

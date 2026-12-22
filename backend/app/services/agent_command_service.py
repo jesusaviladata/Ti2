@@ -299,7 +299,10 @@ class AgentCommandService:
                 Backup.run_id == run_id,
             )
         )
-        return list(result.scalars().all())
+        backups = list(result.scalars().all())
+        # El reintento del ciclo por base solo afecta a la base pedida.
+        only = command.payload.get("databaseName") if command.command_type == "retry_backup_delivery" else None
+        return [item for item in backups if not only or item.database_name == only]
 
     async def _file_run_for_command(self, command: AgentCommand):
         raw_id = command.payload.get("fileRunId")
@@ -500,6 +503,16 @@ class AgentCommandService:
                 item.sha256_hash = str(details.get("fileSha256") or "") or None
                 item.finished_at = self.now()
                 item.delivery_status = "processing"
+        elif item is not None and phase == "transferring":
+            # Ciclo por base: el avance es solo de la base en turno.
+            item.delivery_status = "processing"
+            item.delivery_phase = phase
+            percent = details.get("percent")
+            item.delivery_progress = max(0, min(99, percent)) if isinstance(percent, int) else 0
+        elif item is not None and phase == "delivered":
+            self._apply_delivery(item, details)
+        elif item is not None and phase == "database_failed":
+            self._apply_database_failure(item, details, self.now())
         elif phase in {"compressing", "archive_ready", "transferring"}:
             percent = {"compressing": 35, "archive_ready": 60, "transferring": 80}[phase]
             for backup in backups:
@@ -511,6 +524,36 @@ class AgentCommandService:
                         backup.archive_path = str(details.get("zipPath") or "") or None
                         backup.archive_size_bytes = int(details.get("zipSizeBytes") or 0) or None
                         backup.archive_sha256 = str(details.get("zipSha256") or "") or None
+
+    @staticmethod
+    def _apply_delivery(backup: Backup, data: dict[str, Any]) -> None:
+        transfer = data.get("transfer") if isinstance(data.get("transfer"), dict) else {}
+        local = transfer.get("type") == "local"
+        backup.delivery_status = "local_ready" if local else "delivered"
+        backup.delivery_phase = backup.delivery_status
+        backup.delivery_progress = 100
+        backup.delivery_error_message = None
+        backup.archive_path = str(transfer.get("path") or "") or None
+        backup.archive_size_bytes = int(transfer.get("sizeBytes") or 0) or None
+        backup.archive_sha256 = str(transfer.get("sha256") or "") or None
+
+    @staticmethod
+    def _apply_database_failure(backup: Backup, data: dict[str, Any], now: datetime) -> None:
+        message = str(data.get("message") or "El respaldo no pudo completarse")
+        if data.get("stage") == "delivery":
+            # El .bak es válido y sigue en el servidor: se puede reintentar el envío.
+            backup.status = BackupStatus.completed
+            backup.delivery_status = "failed"
+            backup.delivery_phase = "failed"
+            backup.delivery_error_message = message
+            backup.archive_path = str(data.get("sourcePath") or "") or None
+            backup.archive_size_bytes = int(data.get("fileSizeBytes") or 0) or None
+            backup.archive_sha256 = str(data.get("fileSha256") or "") or None
+            return
+        backup.status = BackupStatus.failed
+        backup.phase = "failed"
+        backup.error_message = message
+        backup.finished_at = now
 
     async def _project_backup_complete(
         self, command: AgentCommand, result: dict[str, Any], now: datetime
@@ -525,8 +568,28 @@ class AgentCommandService:
         }
         transfer = result.get("transfer") if isinstance(result.get("transfer"), dict) else {}
         direct = result.get("deliveryMode") == "direct" or transfer.get("type") == "smb_direct"
+        sequential = result.get("deliveryMode") == "sequential"
+        failures = {
+            str(item.get("databaseName")): item
+            for item in result.get("failures", [])
+            if isinstance(item, dict)
+        }
         for backup in backups:
             data = results.get(backup.database_name)
+            if sequential:
+                if data:
+                    backup.status = BackupStatus.completed
+                    backup.phase = "backup_ready"
+                    backup.progress_percent = 100
+                    backup.validation_method = str(data.get("verificationMethod") or "restore_verifyonly")
+                    backup.file_path = str(data.get("fileName") or "") or backup.file_path
+                    backup.file_size_bytes = int(data.get("fileSizeBytes") or 0) or backup.file_size_bytes
+                    backup.sha256_hash = str(data.get("fileSha256") or "") or backup.sha256_hash
+                    backup.finished_at = backup.finished_at or now
+                    self._apply_delivery(backup, data)
+                elif backup.database_name in failures:
+                    self._apply_database_failure(backup, failures[backup.database_name], now)
+                continue
             if data:
                 backup.status = BackupStatus.completed
                 backup.phase = "backup_ready"
@@ -566,6 +629,8 @@ class AgentCommandService:
         if not backups:
             return
         for backup in backups:
+            if backup.delivery_status in {"delivered", "local_ready"}:
+                continue
             if backup.status == BackupStatus.completed:
                 backup.delivery_status = "failed"
                 backup.delivery_phase = "failed"
@@ -691,7 +756,27 @@ class AgentCommandService:
 
         databases = result.get("databases", [])
         total = len(databases)
-        zip_name = str(result.get("zipFileName") or "archivo ZIP")
+        failures = [item for item in result.get("failures", []) if isinstance(item, dict)]
+        if failures:
+            names = ", ".join(str(item.get("databaseName")) for item in failures[:5])
+            extra = f" y {len(failures) - 5} más" if len(failures) > 5 else ""
+            self.db.add(
+                Notification(
+                    tenant_id=command.tenant_id,
+                    user_id=None,
+                    kind="backup_fail",
+                    title="Lote de respaldos con fallos",
+                    message=f"{total} correctas y {len(failures)} con fallo: {names}{extra}",
+                    severity="error",
+                    metadata_json={
+                        "jobId": str(command.job_id) if command.job_id else None,
+                        "databaseCount": total,
+                        "failedCount": len(failures),
+                    },
+                )
+            )
+            return
+        zip_name = str(result.get("zipFileName") or "un ZIP por base")
         self.db.add(
             Notification(
                 tenant_id=command.tenant_id,

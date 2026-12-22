@@ -1,4 +1,4 @@
-DATA EXPRESS AGENT 0.5.2 - INSTALACION
+DATA EXPRESS AGENT 0.5.3 - INSTALACION
 ========================================
 
 NO abra DataExpressAgent.exe con doble clic.
@@ -69,20 +69,20 @@ COMPATIBILIDAD
 - Reporta capacidad de los discos y bloquea el inicio si invadiria la reserva critica.
 - Permite Full directo a SMB para bases grandes, sin ZIP ni copia temporal local.
 - Incluye motor piloto de archivos Full, incremental y diferencial para local y SMB.
-- Guarda Full directamente en Fecha\Backup_Fecha.zip y diferencial en Fecha\DIFERENCIAL\Backup_Fecha.zip.
+- Crea un ZIP por base en Servidor\Fecha\Base_Fecha_Hora.zip (DIFERENCIAL y LOG en su carpeta).
+  Nunca reemplaza un ZIP existente.
 - Nombra los archivos Base_Fecha.bak y Base_Fecha_DIF.bak.
 - Permite administrar perfiles SQL y destinos desde el dashboard con secretos cifrados para este agente.
 - Conserva compatibilidad con agentes y perfiles 0.4.2 durante una actualizacion escalonada.
-- Usa una carpeta temporal por lote y elimina los .bak despues de validar y transferir el ZIP.
-- Si la compresion o transferencia falla, conserva los .bak temporales para recuperacion.
-- Usa compresion ZIP rapida para reducir el tiempo de CPU.
+- Procesa una base a la vez: crea el .bak, lo valida, escribe el ZIP directamente en el destino,
+  lo verifica y borra el .bak antes de empezar la siguiente.
+- Si el envio falla, conserva el .bak de esa base para reintentar y continua con las demas.
+- Usa la compresion de SQL Server cuando la edicion la admite.
 - Acepta huellas SFTP en formato OpenSSH o Base64 con relleno.
 - Permite eliminar directamente los logs estructurales validados por una simulacion,
   con limites por cantidad y tamano y omision de archivos cambiados o inaccesibles.
 - Guarda los archivos internos con nombres legibles, por ejemplo BASE_FULL.bak,
   sin agregar el identificador tecnico del lote despues del tipo de backup.
-- Marca el backup como completado al terminar la validacion y transferencia del ZIP;
-  la eliminacion de los .bak temporales continua en segundo plano y se reintenta.
 
 ACTUALIZACION DE UNA INSTALACION EXISTENTE
 
