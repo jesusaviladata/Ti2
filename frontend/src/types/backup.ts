@@ -11,7 +11,7 @@ export interface BackupOrigin {
 
 export type StepTimings = Partial<
   Record<"backup" | "validate" | "hash" | "wait" | "send" | "verify" | "total", number>
->;
+> & { verifiedAt?: "destination" | "network" };
 
 export interface BackupRecord {
   id:            string;

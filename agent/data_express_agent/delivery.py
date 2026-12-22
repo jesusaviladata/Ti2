@@ -6,6 +6,11 @@ El ``.bak`` se lee del disco del servidor y el ZIP se va creando en el destino
 * se escribe con nombre ``.part`` y solo recibe su nombre final cuando se releyó
   completo del destino y su SHA-256 coincide;
 * nunca reemplaza a otro: si el nombre existe se usa ``_2``, ``_3``...
+
+Para no traer el ZIP de vuelta por la red, primero se pide la huella al propio
+destino: ``sha256sum`` por SSH en SFTP, o el comprobador de Data Express en una
+carpeta compartida. Solo se acepta si coincide exactamente; ante cualquier duda
+se relee el archivo por la red.
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import time
 import zipfile
 import zlib
@@ -27,6 +33,14 @@ from typing import Any
 CHUNK_BYTES = 4 * 1024 * 1024
 _SAMPLE_BYTES = 256 * 1024
 _SAMPLES = 8
+
+VERIFY_FOLDER = ".dataexpress-verify"
+# Por debajo de este tamaño releer por la red es más rápido que pedir la huella.
+REMOTE_VERIFY_MIN_BYTES = 16 * 1024 * 1024
+_VERIFIER_FIRST_WAIT = 20.0
+_VERIFIER_STALL = 90.0
+_VERIFIER_RETRY_AFTER = 600.0
+_unresponsive: dict[str, float] = {}
 
 
 class DeliveryError(RuntimeError):
@@ -78,6 +92,52 @@ class FolderTarget:
 
     def remove(self, path: str) -> None:
         Path(path).unlink(missing_ok=True)
+
+    def remote_sha256(self, path: str, size: int, on_percent: Callable[[float], None] | None) -> str | None:
+        """Pide la huella al comprobador instalado en el servidor de respaldos.
+
+        El agente crea ``<id>.json`` y el comprobador escribe en ese mismo archivo. Se
+        reutiliza un archivo existente porque Windows recuerda unos segundos que un
+        archivo de red "no existe". ``beat`` cambia mientras el comprobador trabaja.
+        """
+        if self.kind != "smb":
+            return None
+        folder = self.root / VERIFY_FOLDER
+        key = str(self.root).casefold()
+        if time.monotonic() < _unresponsive.get(key, 0) or not folder.is_dir():
+            return None
+        request = folder / f"{os.urandom(12).hex()}.json"
+        relative = Path(path).relative_to(self.root).as_posix()
+        try:
+            request.write_text(
+                json.dumps({"version": 1, "status": "pending", "path": relative, "size": size}), encoding="utf-8"
+            )
+            beat: Any = None
+            deadline = time.monotonic() + _VERIFIER_FIRST_WAIT
+            while time.monotonic() < deadline:
+                time.sleep(0.5)
+                try:
+                    answer = json.loads(request.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    continue  # el comprobador está escribiendo
+                if not isinstance(answer, dict) or answer.get("status") == "pending":
+                    continue
+                if answer.get("status") == "done":
+                    return str(answer.get("sha256") or "").lower() if answer.get("size") == size else None
+                if answer.get("status") == "error":
+                    return None
+                if answer.get("beat") != beat:
+                    beat = answer.get("beat")
+                    deadline = time.monotonic() + _VERIFIER_STALL
+                    if on_percent and isinstance(answer.get("percent"), (int, float)):
+                        on_percent(float(answer["percent"]))
+            _unresponsive[key] = time.monotonic() + _VERIFIER_RETRY_AFTER
+            return None
+        finally:
+            try:
+                request.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def close(self) -> None:
         return None
@@ -133,6 +193,32 @@ class SftpTarget:
             self.sftp.remove(path)
         except FileNotFoundError:
             return
+
+    def remote_sha256(self, path: str, size: int, on_percent: Callable[[float], None] | None) -> str | None:
+        """Calcula la huella en el servidor si la cuenta SSH permite ejecutar ``sha256sum``."""
+        transport = self.client.get_transport()
+        transport.set_keepalive(30)
+        channel = transport.open_session(timeout=30)
+        try:
+            channel.exec_command(f"sha256sum -- {shlex.quote(path)}")
+            deadline = time.monotonic() + 120 + size / (5 * 1024 * 1024)
+            while not channel.exit_status_ready():
+                if time.monotonic() > deadline or channel.closed:
+                    return None
+                time.sleep(0.2)
+            if channel.recv_exit_status() != 0:
+                return None
+            channel.settimeout(30)
+            output = b""
+            while len(output) < 4096:
+                data = channel.recv(4096)
+                if not data:
+                    break
+                output += data
+            match = re.match(rb"\\?([0-9a-fA-F]{64})\s", output)
+            return match.group(1).decode("ascii").lower() if match else None
+        finally:
+            channel.close()
 
     def close(self) -> None:
         self.client.close()
@@ -261,16 +347,29 @@ def _publish_verified(
             write(writer)
             writer.flush()
         sent = time.monotonic()
-        digest = hashlib.sha256()
-        size = 0
-        with target.open_read(partial) as stream:
-            for chunk in iter(lambda: stream.read(CHUNK_BYTES), b""):
-                digest.update(chunk)
-                size += len(chunk)
-                if on_verify:
-                    on_verify(size, writer.size)
-        if size != writer.size or digest.digest() != writer.digest.digest():
-            raise DeliveryError("TRANSFER_VERIFY_FAILED", "El archivo en el destino no coincide con el enviado")
+        expected = writer.digest.hexdigest()
+        at_destination = False
+        if writer.size >= REMOTE_VERIFY_MIN_BYTES:
+            try:
+                answer = target.remote_sha256(
+                    partial,
+                    writer.size,
+                    (lambda percent: on_verify(int(percent), 100)) if on_verify else None,
+                )
+                at_destination = answer == expected
+            except Exception:  # noqa: BLE001 - es una optimización: se relee por la red
+                at_destination = False
+        if not at_destination:
+            digest = hashlib.sha256()
+            size = 0
+            with target.open_read(partial) as stream:
+                for chunk in iter(lambda: stream.read(CHUNK_BYTES), b""):
+                    digest.update(chunk)
+                    size += len(chunk)
+                    if on_verify:
+                        on_verify(size, writer.size)
+            if size != writer.size or digest.hexdigest() != expected:
+                raise DeliveryError("TRANSFER_VERIFY_FAILED", "El archivo en el destino no coincide con el enviado")
         if check:
             with target.open_read(partial) as stream:
                 check(stream)
@@ -298,8 +397,9 @@ def _publish_verified(
         "path": final,
         "fileName": posixpath.basename(final.replace("\\", "/")),
         "sizeBytes": writer.size,
-        "sha256": digest.hexdigest(),
+        "sha256": expected,
         "verified": True,
+        "verifiedAt": "destination" if at_destination else "network",
         "sendSeconds": round(sent - started, 1),
         "verifySeconds": round(time.monotonic() - sent, 1),
     }

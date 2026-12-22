@@ -248,11 +248,12 @@ async def test_step_timings_are_stored_and_kept_on_delivery_retry():
     )
     assert item.step_timings == {"backup": 60, "validate": 20.5, "hash": 10, "wait": 0}
     retry = {**delivered("A"), "timings": {"send": 30, "verify": 25}}
+    retry["transfer"]["verifiedAt"] = "destination"
     await service._project_backup_complete(
         command("retry_backup_delivery"),
         {"deliveryMode": "sequential", "databases": [retry], "failures": []}, datetime.now(timezone.utc),
     )
-    assert item.step_timings["total"] == 145.5
+    assert item.step_timings["total"] == 145.5 and item.step_timings["verifiedAt"] == "destination"
 
     from app.services.backup_serializers import serialize_backup
 

@@ -9,6 +9,8 @@ const STEPS = [
   ["verify", "comprobar"],
 ] as const;
 
+const VERIFY_LABEL = { destination: "comprobar en el destino", network: "comprobar por la red" };
+
 export function formatSeconds(seconds: number): string {
   if (seconds < 60) return `${Math.max(1, Math.round(seconds))} s`;
   const minutes = Math.round(seconds / 60);
@@ -30,7 +32,7 @@ export function StepTimings({ timings, archiveBytes, fileBytes }: { timings?: Ti
       {steps.map(([key, label], index) => (
         <span key={key} className={key === slowest ? "font-medium text-crema/85" : undefined}>
           {index ? " · " : ""}
-          {label} {formatSeconds(timings[key]!)}
+          {key === "verify" ? VERIFY_LABEL[timings.verifiedAt ?? "network"] : label} {formatSeconds(timings[key]!)}
           {key === "send" ? speed(archiveBytes, timings.send) : key === "backup" ? speed(fileBytes, timings.backup) : ""}
         </span>
       ))}

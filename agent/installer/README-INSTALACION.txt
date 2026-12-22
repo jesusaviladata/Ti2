@@ -1,4 +1,4 @@
-DATA EXPRESS AGENT 0.5.5 - INSTALACION
+DATA EXPRESS AGENT 0.5.6 - INSTALACION
 ========================================
 
 NO abra DataExpressAgent.exe con doble clic.
@@ -83,6 +83,22 @@ COMPATIBILIDAD
   con limites por cantidad y tamano y omision de archivos cambiados o inaccesibles.
 - Guarda los archivos internos con nombres legibles, por ejemplo BASE_FULL.bak,
   sin agregar el identificador tecnico del lote despues del tipo de backup.
+
+COMPROBADOR EN EL SERVIDOR DE RESPALDOS (opcional, recomendado en redes lentas)
+
+Evita traer cada ZIP de vuelta por la red para comprobarlo. Copie esta carpeta al servidor
+de RESPALDOS y ejecute ahi, no en el servidor del agente:
+
+  Instalar-Comprobador-Respaldos.cmd
+
+- Pide la ruta LOCAL de la misma carpeta que usa como destino (por ejemplo E:\Respaldos).
+- Registra la tarea programada DataExpress-Comprobador con la cuenta LOCAL SERVICE, que
+  solo puede leer los respaldos. No abre puertos ni guarda contrasenas.
+- Al terminar hace una prueba real y avisa si no responde.
+- Para quitarlo: .\installer\Install-BackupVerifier.ps1 -Uninstall
+- Si el comprobador no responde, el agente comprueba por la red como siempre.
+- Con destinos SFTP en Linux no se instala nada: el agente usa sha256sum si la cuenta puede
+  ejecutar comandos.
 
 ACTUALIZACION DE UNA INSTALACION EXISTENTE
 

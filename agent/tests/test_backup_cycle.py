@@ -7,7 +7,10 @@ import contextlib
 import hashlib
 import json
 import os
+import shlex
 import socket
+import subprocess
+import sys
 import threading
 import time
 import zipfile
@@ -17,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from agent.data_express_agent import backup as backup_module
+from agent.data_express_agent import delivery as delivery_module
 from agent.data_express_agent.backup import BackupError, BackupExecutor, archive_name
 from agent.data_express_agent.delivery import DeliveryError, FolderTarget, SftpTarget, open_sftp_target
 
@@ -425,6 +429,8 @@ def sftp(tmp_path):
     paramiko = pytest.importorskip("paramiko")
     share = tmp_path / "sftp"
     share.mkdir()
+    commands: list[str] = []
+    allow_exec = {"on": False}
 
     class Handle(paramiko.SFTPHandle):
         def stat(self):
@@ -472,6 +478,21 @@ def sftp(tmp_path):
         def check_channel_request(self, *_a):
             return paramiko.OPEN_SUCCEEDED
 
+        def check_channel_exec_request(self, channel, command):
+            commands.append(command.decode())
+            if not allow_exec["on"]:
+                return False
+
+            def answer():
+                path = shlex.split(command.decode())[-1]
+                digest = hashlib.sha256(Path(str(share) + path).read_bytes()).hexdigest()
+                channel.sendall(f"{'0' * 64 if allow_exec.get('lie') else digest}  {path}\n".encode())
+                channel.send_exit_status(0)
+                channel.close()
+
+            threading.Timer(0.05, answer).start()
+            return True
+
         def check_auth_publickey(self, *_a):
             return paramiko.AUTH_SUCCESSFUL
 
@@ -500,7 +521,7 @@ def sftp(tmp_path):
     fingerprint = base64.b64encode(hashlib.sha256(host_key.asbytes()).digest()).decode()
     yield share, {
         "id": "red", "type": "sftp", "host": "127.0.0.1", "port": listener.getsockname()[1], "username": "u",
-        "privateKey": key_file.read_text(), "hostKeySha256": f"SHA256:{fingerprint}", "path": "/respaldos/ti",
+        "privateKey": key_file.read_text(), "hostKeySha256": f"SHA256:{fingerprint}", "path": "/respaldos/ti", "_exec": allow_exec, "_commands": commands,
     }
     listener.close()
     for transport in transports:
@@ -570,3 +591,179 @@ def test_database_list_survives_without_permission_and_stays_small():
     names = [f"Base_de_datos_con_nombre_largo_{i:05}" for i in range(2000)]
     assert len(json.dumps(_list(names, dict.fromkeys(names, 10**12)))) < 256 * 1024
     assert "databaseDetails" not in _list([*names, "una_mas"], {})
+
+
+# ─────────────── Comprobación en el servidor de respaldos ───────────────
+@pytest.fixture
+def small_files(monkeypatch):
+    monkeypatch.setattr(delivery_module, "REMOTE_VERIFY_MIN_BYTES", 1)
+    monkeypatch.setattr(delivery_module, "_unresponsive", {})
+
+
+def _count_reads(target):
+    """Bytes leídos de vuelta por la red."""
+    read = []
+    original = target.open_read
+
+    def counted(path):
+        stream = original(path)
+        inner = stream.read
+
+        class Proxy:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                stream.close()
+
+            def read(self, *args):
+                data = inner(*args)
+                read.append(len(data))
+                return data
+
+            def __getattr__(self, name):
+                return getattr(stream, name)
+
+        return Proxy()
+
+    target.open_read = counted
+    return read
+
+
+def test_sftp_hash_is_computed_on_the_server(tmp_path, sftp, small_files):
+    share, destination = sftp
+    destination["_exec"]["on"] = True
+    server = Server(tmp_path, tmp_path / "sin-uso", bytes_per_db=3_000_000)
+
+    def random_bak(_c, _db, _t, path, **_k):
+        path.write_bytes(os.urandom(3_000_000))
+        return "restore_verifyonly"
+
+    server.executor._backup_database = random_bak
+    reads = []
+
+    def opened(_d):
+        target = open_sftp_target(destination)
+        reads.append(_count_reads(target))
+        return target
+
+    server.executor._open_target = opened
+    transfer = server.run(["Base01"])["databases"][0]["transfer"]
+    assert transfer["verifiedAt"] == "destination"
+    assert sum(reads[0]) < 100_000  # solo el índice del ZIP, no los 3 MB
+    assert destination["_commands"][0].startswith("sha256sum -- ")
+    assert hashlib.sha256((share / transfer["path"].lstrip("/")).read_bytes()).hexdigest() == transfer["sha256"]
+
+
+@pytest.mark.parametrize("mode", [{"on": False}, {"on": True, "lie": True}])
+def test_sftp_falls_back_to_reading_when_server_hash_is_missing_or_different(tmp_path, sftp, small_files, mode):
+    _share, destination = sftp
+    destination["_exec"].update(mode)
+    server = Server(tmp_path, tmp_path / "sin-uso")
+    server.executor._open_target = lambda _d: open_sftp_target(destination)
+    result = server.run(["Base01"])
+    assert result["failures"] == [] and result["databases"][0]["transfer"]["verifiedAt"] == "network"
+
+
+WATCHER = Path(__file__).resolve().parents[1] / "installer" / "Watch-BackupVerification.ps1"
+
+
+@pytest.fixture
+def smb(tmp_path):
+    """Carpeta compartida real de este equipo (\\\\localhost\\C$) con el comprobador en marcha."""
+    if sys.platform != "win32":
+        pytest.skip("requiere Windows")
+    local = tmp_path / "respaldos"
+    (local / delivery_module.VERIFY_FOLDER).mkdir(parents=True)
+    unc = Path(f"\\\\localhost\\{local.drive[0]}$") / local.relative_to(local.anchor)
+    if not unc.exists():
+        pytest.skip("sin acceso a la carpeta administrativa")
+    watcher = subprocess.Popen(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(WATCHER), "-Root", str(local),
+         "-PollMilliseconds", "200", "-StopAfterSeconds", "60"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    yield local, unc
+    watcher.kill()
+    watcher.wait()
+
+
+def test_real_smb_share_is_verified_by_the_backup_server(tmp_path, smb, small_files):
+    local, unc = smb
+    server = Server(tmp_path, unc)
+    reads = []
+
+    def opened(_d):
+        target = FolderTarget(unc, "smb")
+        reads.append(_count_reads(target))
+        return target
+
+    server.executor._open_target = opened
+
+    def random_bak(_c, _db, _t, path, **_k):
+        path.write_bytes(os.urandom(3_000_000))
+        return "restore_verifyonly"
+
+    server.executor._backup_database = random_bak
+    result = server.run(["Base01", "Hotel_Ñandu".replace("Ñ", "N"), "Base03"])
+    assert result["failures"] == []
+    assert {d["transfer"]["verifiedAt"] for d in result["databases"]} == {"destination"}
+    assert all(sum(item) < 100_000 for item in reads)
+    assert not list((local / delivery_module.VERIFY_FOLDER).iterdir())  # sin solicitudes olvidadas
+    for item in result["databases"]:
+        assert hashlib.sha256(Path(item["transfer"]["path"]).read_bytes()).hexdigest() == item["transfer"]["sha256"]
+
+
+def test_verifier_only_reads_part_files_inside_the_folder(tmp_path, smb):
+    local, _unc = smb
+    (tmp_path / "secreto.part").write_text("fuera")
+    (local / "respaldo.zip").write_text("zip")
+    (local / "ok.part").write_bytes(b"hola")
+    queue = local / delivery_module.VERIFY_FOLDER
+    cases = {"a": "../secreto.part", "b": str(tmp_path / "secreto.part"), "c": "respaldo.zip", "d": "no-existe.part", "e": "ok.part"}
+    for name, path in cases.items():
+        (queue / f"{name}.json").write_text(json.dumps({"version": 1, "status": "pending", "path": path, "size": 4}))
+    (queue / "basura.json").write_text("{no es json")
+
+    def answers():
+        try:
+            return {n: json.loads((queue / f"{n}.json").read_text()) for n in cases}
+        except (OSError, ValueError):
+            return {}
+
+    assert _until(lambda: answers() and all(a["status"] in {"done", "error"} for a in answers().values()), 20)
+    result = answers()
+    assert [result[n]["status"] for n in "abcde"] == ["error", "error", "error", "error", "done"]
+    assert result["e"]["sha256"] == hashlib.sha256(b"hola").hexdigest() and "sha256" not in result["a"]
+
+
+def test_smb_falls_back_when_verifier_is_missing_dead_or_wrong(tmp_path, small_files, monkeypatch):
+    remote = tmp_path / "respaldos"
+    result = Server(tmp_path, remote).run(["Base01"], run_id="sin-comprobador")
+    assert result["databases"][0]["transfer"]["verifiedAt"] == "network"
+
+    queue = remote / delivery_module.VERIFY_FOLDER
+    queue.mkdir()
+    monkeypatch.setattr(delivery_module, "_VERIFIER_FIRST_WAIT", 0.6)
+    started = time.monotonic()
+    result = Server(tmp_path, remote).run([f"Base{i}" for i in range(5)], run_id="apagado")
+    assert {d["transfer"]["verifiedAt"] for d in result["databases"]} == {"network"}
+    assert time.monotonic() - started < 3  # solo espera una vez, no en cada base
+    assert not list(queue.iterdir())
+
+    delivery_module._unresponsive.clear()
+    stop = threading.Event()
+
+    def liar():
+        while not stop.wait(0.05):
+            for path in queue.glob("*.json"):
+                with contextlib.suppress(OSError, ValueError):
+                    request = json.loads(path.read_text())
+                    path.write_text(json.dumps({"status": "done", "beat": 1, "size": request["size"], "sha256": "0" * 64}))
+
+    thread = threading.Thread(target=liar)
+    thread.start()
+    result = Server(tmp_path, remote).run(["Base09"], run_id="equivocado")
+    stop.set()
+    thread.join()
+    assert result["databases"][0]["transfer"]["verifiedAt"] == "network" and result["failures"] == []

@@ -541,7 +541,10 @@ class AgentCommandService:
             # Reintento de envío: se rehace el total con los pasos conocidos.
             merged.pop("total", None)
             if "send" in merged:
-                merged["total"] = round(sum(merged.values()), 1)
+                merged["total"] = round(sum(merged[step] for step in steps if step in merged), 1)
+        transfer = data.get("transfer") if isinstance(data.get("transfer"), dict) else {}
+        if transfer.get("verifiedAt") in {"destination", "network"}:
+            merged["verifiedAt"] = transfer["verifiedAt"]
         backup.step_timings = merged
 
     @classmethod
