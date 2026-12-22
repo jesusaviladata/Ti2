@@ -236,3 +236,26 @@ async def test_retry_of_one_database_does_not_touch_the_others():
         retry, {"deliveryMode": "sequential", "databases": [delivered("B")], "failures": []}, datetime.now(timezone.utc)
     )
     assert second.delivery_status == "delivered" and second.archive_path.endswith("B.zip")
+
+
+@pytest.mark.asyncio
+async def test_step_timings_are_stored_and_kept_on_delivery_retry():
+    item = named("A")
+    service = LifecycleService([item])
+    failed = {**undelivered("A"), "timings": {"backup": 60, "validate": 20.5, "hash": 10, "wait": 0, "mal": 1, "send": -5}}
+    await service._project_backup_complete(
+        command(), {"deliveryMode": "sequential", "databases": [], "failures": [failed]}, datetime.now(timezone.utc)
+    )
+    assert item.step_timings == {"backup": 60, "validate": 20.5, "hash": 10, "wait": 0}
+    retry = {**delivered("A"), "timings": {"send": 30, "verify": 25}}
+    await service._project_backup_complete(
+        command("retry_backup_delivery"),
+        {"deliveryMode": "sequential", "databases": [retry], "failures": []}, datetime.now(timezone.utc),
+    )
+    assert item.step_timings["total"] == 145.5
+
+    from app.services.backup_serializers import serialize_backup
+
+    item.created_at = datetime.now(timezone.utc)
+    data = serialize_backup(item)
+    assert data["durationSecs"] == 145 and data["stepTimings"]["send"] == 30

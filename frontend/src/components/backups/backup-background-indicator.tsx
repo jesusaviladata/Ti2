@@ -32,7 +32,7 @@ function getAgentProgress(job?: {
     const fraction = job.phase === "transferring" ? 0.8 : 0;
     return {
       percent: Math.min(98, Math.max(10, Math.round(10 + ((completed + fraction) / total) * 88))),
-      label: job.phase === "transferring" ? `Enviando ZIP ${Math.min(completed + 1, total)} de ${total}` : `${completed} de ${total} bases procesadas`,
+      label: job.phase === "transferring" ? `Enviando ZIP · ${completed} de ${total} listas` : `${completed} de ${total} listas`,
       done: false,
       failed: false,
     };
@@ -41,12 +41,11 @@ function getAgentProgress(job?: {
   if (["backing_up", "creating_bak", "validating_bak", "backup_ready"].includes(job.phase)) {
     const completed = Math.min(job.processedUnits, total);
     const phaseFraction = job.phase === "validating_bak" ? 0.75 : job.phase === "backup_ready" ? 1 : 0.25;
-    const activeBase = Math.min(completed + 1, total);
     const label = job.phase === "validating_bak"
-      ? `Validando base ${activeBase} de ${total}`
+      ? `Validando .BAK · ${completed} de ${total} listas`
       : job.phase === "backup_ready"
-        ? `.BAK ${activeBase} de ${total} validado`
-        : `Creando .BAK ${activeBase} de ${total}`;
+        ? `.BAK validado · ${completed} de ${total} listas`
+        : `Creando .BAK · ${completed} de ${total} listas`;
     return {
       percent: Math.min(98, Math.max(10, Math.round(10 + ((completed + phaseFraction * 0.6) / total) * 88))),
       label,

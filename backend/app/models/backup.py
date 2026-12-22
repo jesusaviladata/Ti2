@@ -60,6 +60,7 @@ class Backup(Base):
     archive_size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     archive_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     origin_snapshot: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    step_timings: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(

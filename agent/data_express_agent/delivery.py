@@ -254,11 +254,13 @@ def _publish_verified(
     stem, extension = os.path.splitext(file_name)
     join = posixpath.join if target.kind == "sftp" else os.path.join
     partial = join(folder, f".{stem}.{os.urandom(4).hex()}.part")
+    started = time.monotonic()
     try:
         with target.open_write(partial) as stream:
             writer = _HashingWriter(stream)
             write(writer)
             writer.flush()
+        sent = time.monotonic()
         digest = hashlib.sha256()
         size = 0
         with target.open_read(partial) as stream:
@@ -298,6 +300,8 @@ def _publish_verified(
         "sizeBytes": writer.size,
         "sha256": digest.hexdigest(),
         "verified": True,
+        "sendSeconds": round(sent - started, 1),
+        "verifySeconds": round(time.monotonic() - sent, 1),
     }
 
 

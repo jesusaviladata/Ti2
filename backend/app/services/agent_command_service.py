@@ -526,7 +526,27 @@ class AgentCommandService:
                         backup.archive_sha256 = str(details.get("zipSha256") or "") or None
 
     @staticmethod
-    def _apply_delivery(backup: Backup, data: dict[str, Any]) -> None:
+    def _apply_timings(backup: Backup, data: dict[str, Any]) -> None:
+        raw = data.get("timings")
+        if not isinstance(raw, dict):
+            return
+        steps = ("backup", "validate", "hash", "wait", "send", "verify", "total")
+        valid = {
+            step: float(raw[step])
+            for step in steps
+            if isinstance(raw.get(step), (int, float)) and 0 <= raw[step] < 10_000_000
+        }
+        merged = {**(backup.step_timings or {}), **valid}
+        if "total" not in valid:
+            # Reintento de envío: se rehace el total con los pasos conocidos.
+            merged.pop("total", None)
+            if "send" in merged:
+                merged["total"] = round(sum(merged.values()), 1)
+        backup.step_timings = merged
+
+    @classmethod
+    def _apply_delivery(cls, backup: Backup, data: dict[str, Any]) -> None:
+        cls._apply_timings(backup, data)
         transfer = data.get("transfer") if isinstance(data.get("transfer"), dict) else {}
         local = transfer.get("type") == "local"
         backup.delivery_status = "local_ready" if local else "delivered"
@@ -537,8 +557,9 @@ class AgentCommandService:
         backup.archive_size_bytes = int(transfer.get("sizeBytes") or 0) or None
         backup.archive_sha256 = str(transfer.get("sha256") or "") or None
 
-    @staticmethod
-    def _apply_database_failure(backup: Backup, data: dict[str, Any], now: datetime) -> None:
+    @classmethod
+    def _apply_database_failure(cls, backup: Backup, data: dict[str, Any], now: datetime) -> None:
+        cls._apply_timings(backup, data)
         message = str(data.get("message") or "El respaldo no pudo completarse")
         if data.get("stage") == "delivery":
             # El .bak es válido y sigue en el servidor: se puede reintentar el envío.

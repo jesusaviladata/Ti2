@@ -11,6 +11,7 @@ import threading
 import time
 import zipfile
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -242,6 +243,7 @@ class BackupExecutor:
         self.size_history = size_history or {}
         self.server_name = safe_server_name(server_name or platform.node())
         self._sleep = sleep
+        self._marker_lock = threading.Lock()
 
     def _allocated_database_bytes(
         self, connection: Any, databases: list[str]
@@ -423,10 +425,13 @@ class BackupExecutor:
         except OSError:
             return
 
-    def _require_free_space(self, root: Path, needed: int, payload: dict[str, Any], database: str) -> None:
+    def _space(self, root: Path, payload: dict[str, Any]) -> tuple[int, int]:
         thresholds = payload.get("storageThresholds") or {}
         reserve = int(thresholds.get("criticalFreeBytes") or 10 * 1024**3)
-        free = int(self.disk_usage(root).free)
+        return int(self.disk_usage(root).free), reserve
+
+    def _require_free_space(self, root: Path, needed: int, payload: dict[str, Any], database: str) -> None:
+        free, reserve = self._space(root, payload)
         if free - needed < reserve:
             raise BackupError(
                 "BACKUP_SPACE_INSUFFICIENT",
@@ -462,8 +467,9 @@ class BackupExecutor:
         # Bloqueado: queda marcado y se borra al iniciar el siguiente respaldo.
         marker = source.parent / _CLEANUP_MARKER
         try:
-            names = json.loads(marker.read_text(encoding="utf-8")).get("files", []) if marker.exists() else []
-            marker.write_text(json.dumps({"files": sorted({*names, source.name})}), encoding="utf-8")
+            with self._marker_lock:
+                names = json.loads(marker.read_text(encoding="utf-8")).get("files", []) if marker.exists() else []
+                marker.write_text(json.dumps({"files": sorted({*names, source.name})}), encoding="utf-8")
         except (OSError, ValueError):
             _LOGGER.warning("No se pudo marcar para borrado %s", source.name)
         return False
@@ -535,11 +541,13 @@ class BackupExecutor:
         backup_type: str,
         progress: ProgressCallback | None,
     ) -> dict[str, Any]:
-        """Respalda, entrega y libera una base antes de empezar la siguiente.
+        """Respalda y entrega base por base, adelantando como máximo una.
 
-        En el servidor solo existe el ``.bak`` de la base en turno. El ZIP se crea en
-        el destino. El ``.bak`` se borra únicamente cuando el ZIP quedó verificado; si
-        la entrega falla se conserva para reintentar y se continúa con las demás.
+        Mientras se envía una base se crea el ``.bak`` de la siguiente, solo si cabe
+        dejando la reserva; si no cabe, espera a que la anterior se envíe y se borre.
+        Nunca hay más de dos ``.bak`` en proceso. El ZIP se crea en el destino y el
+        ``.bak`` se borra únicamente cuando el ZIP quedó verificado; si la entrega
+        falla se conserva para reintentar y se continúa con las demás.
         """
         root = Path(str(profile.get("backupRoot") or "D:\\"))
         if not root.is_absolute():
@@ -561,58 +569,93 @@ class BackupExecutor:
 
         origin = dict(payload.get("origin") or {})
         sizes = self._load_sizes(root)
-        results: list[dict[str, Any]] = []
-        failures: list[dict[str, Any]] = []
-        first_error: BackupError | None = None
+        delivered: dict[str, dict[str, Any]] = {}
+        failed: dict[str, dict[str, Any]] = {}
+        errors: dict[str, BackupError] = {}
+        # Dos hilos informan al panel: el que crea los .bak y el que los envía.
+        lock = threading.RLock()
 
-        def report(phase: str, index: int, database: str | None = None, details: dict | None = None) -> None:
-            value: dict[str, Any] = {
-                "phase": phase,
-                "processedUnits": index,
-                "totalUnits": len(databases),
-                "foundCount": len(results),
-            }
-            if database:
-                value["database"] = database
-            if details:
-                value["details"] = details
-            _notify(progress, value)
-
-        for index, database in enumerate(databases, start=1):
-            source = work_dir / backup_member_name(database, date_text, backup_type)
-            detail: dict[str, Any] | None = None
-            try:
-                with self._connect(profile) as connection:
-                    self._require_free_space(
-                        root, self._estimate_bytes(connection, database, backup_type, sizes), payload, database
-                    )
-                    report("creating_bak", index - 1, database)
-                    method = self._backup_database(
-                        connection,
-                        database,
-                        backup_type,
-                        source,
-                        compression=True,
-                        phase=lambda current, index=index, database=database: report(current, index - 1, database),
-                    )
-                if not _wait_for_backup_file(source):
-                    raise BackupError(
-                        "BACKUP_FILE_MISSING", f"SQL Server no dejo un archivo valido para {database}"
-                    )
-                detail = {
-                    "databaseName": database,
-                    "fileName": source.name,
-                    "fileSizeBytes": source.stat().st_size,
-                    "fileSha256": _sha256(source),
-                    "verified": True,
-                    "verificationMethod": method,
+        def report(phase: str, database: str | None = None, details: dict | None = None) -> None:
+            with lock:
+                value: dict[str, Any] = {
+                    "phase": phase,
+                    "processedUnits": len(delivered) + len(failed),
+                    "totalUnits": len(databases),
+                    "foundCount": len(delivered),
                 }
-                self._save_size(root, f"{backup_type}:{database}", detail["fileSizeBytes"])
-                report("backup_ready", index - 1, database, detail)
+                if database:
+                    value["database"] = database
+                if details:
+                    value["details"] = details
+                _notify(progress, value)
+
+        def fail(database: str, exc: Exception, source: Path, detail: dict[str, Any] | None) -> None:
+            if isinstance(exc, BackupError):
+                error = exc
+            else:
+                text = _diagnostic_error_message(exc)
+                error = BackupError(
+                    "BACKUP_DATABASE_FAILED",
+                    f"SQL Server no pudo completar el backup de {database}" + (f": {text}" if text else ""),
+                )
+            failure: dict[str, Any] = {
+                "databaseName": database,
+                "code": error.code,
+                "message": str(error)[:700],
+                "stage": "delivery" if detail else "backup",
+            }
+            if detail:
+                failure.update(detail, sourcePath=str(source))
+            else:
+                # Un .bak a medias o sin validar no sirve y ocupa espacio.
+                self._delete_source(source)
+            with lock:
+                failed[database] = failure
+                errors[database] = error
+                report("database_failed", database, failure)
+
+        def create(connection: Any, database: str, source: Path) -> dict[str, Any]:
+            started_at = time.monotonic()
+            marks = {"validating_bak": started_at}
+
+            def on_phase(current: str) -> None:
+                marks[current] = time.monotonic()
+                report(current, database)
+
+            report("creating_bak", database)
+            method = self._backup_database(
+                connection, database, backup_type, source, compression=True, phase=on_phase
+            )
+            if not _wait_for_backup_file(source):
+                raise BackupError("BACKUP_FILE_MISSING", f"SQL Server no dejo un archivo valido para {database}")
+            validated = time.monotonic()
+            digest = _sha256(source)
+            hashed = time.monotonic()
+            detail = {
+                "databaseName": database,
+                "fileName": source.name,
+                "fileSizeBytes": source.stat().st_size,
+                "fileSha256": digest,
+                "verified": True,
+                "verificationMethod": method,
+                "timings": {
+                    "backup": round(marks["validating_bak"] - started_at, 1),
+                    "validate": round(validated - marks["validating_bak"], 1),
+                    "hash": round(hashed - validated, 1),
+                },
+            }
+            self._save_size(root, f"{backup_type}:{database}", detail["fileSizeBytes"])
+            report("backup_ready", database, detail)
+            return detail
+
+        def deliver(database: str, source: Path, detail: dict[str, Any], ready_at: float) -> None:
+            timings = detail["timings"]
+            timings["wait"] = round(time.monotonic() - ready_at, 1)
+            try:
                 if destination is None:
                     # Destino en el mismo servidor: aquí sí convive el ZIP con este .bak.
                     self._require_free_space(root, detail["fileSizeBytes"], payload, database)
-                report("transferring", index - 1, database, {"percent": 0})
+                report("transferring", database, {"percent": 0})
                 transfer = self._deliver(
                     source,
                     destination=destination,
@@ -631,41 +674,56 @@ class BackupExecutor:
                         "origin": origin,
                         "databases": [detail],
                     },
-                    on_percent=lambda percent, index=index, database=database: report(
-                        "transferring", index - 1, database, {"percent": percent}
-                    ),
+                    on_percent=lambda percent: report("transferring", database, {"percent": percent}),
                 )
+                timings["send"] = transfer.pop("sendSeconds", 0)
+                timings["verify"] = transfer.pop("verifySeconds", 0)
+                timings["total"] = round(sum(timings.values()), 1)
                 released = self._delete_source(source)
-                results.append({**detail, "transfer": transfer, "sourceReleased": released})
-                report("delivered", index, database, {**detail, "transfer": transfer})
             except Exception as exc:  # noqa: BLE001 - el fallo de una base no detiene a las demás
-                if isinstance(exc, BackupError):
-                    error = exc
-                else:
-                    text = _diagnostic_error_message(exc)
-                    error = BackupError(
-                        "BACKUP_DATABASE_FAILED",
-                        f"SQL Server no pudo completar el backup de {database}" + (f": {text}" if text else ""),
-                    )
-                first_error = first_error or error
-                failure: dict[str, Any] = {
-                    "databaseName": database,
-                    "code": error.code,
-                    "message": str(error)[:700],
-                    "stage": "delivery" if detail else "backup",
-                }
-                if detail:
-                    failure.update(detail, sourcePath=str(source))
-                else:
-                    # Un .bak a medias o sin validar no sirve y ocupa espacio.
-                    self._delete_source(source)
-                failures.append(failure)
-                report("database_failed", index, database, failure)
+                fail(database, exc, source, detail)
+                return
+            with lock:
+                delivered[database] = {**detail, "transfer": transfer, "sourceReleased": released}
+                report("delivered", database, delivered[database])
+
+        batch_started = time.monotonic()
+        sender = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dataexpress-delivery")
+        sending: Future | None = None
+        sending_bytes = 0
+        try:
+            for database in databases:
+                source = work_dir / backup_member_name(database, date_text, backup_type)
+                try:
+                    with self._connect(profile) as connection:
+                        needed = self._estimate_bytes(connection, database, backup_type, sizes)
+                        if sending is not None and not sending.done():
+                            # Con destino local, el ZIP que se está escribiendo también ocupará este disco.
+                            pending = sending_bytes if destination is None else 0
+                            free, reserve = self._space(root, payload)
+                            if free - needed - pending < reserve:
+                                sending.result()
+                        self._require_free_space(root, needed, payload, database)
+                        detail = create(connection, database, source)
+                except Exception as exc:  # noqa: BLE001
+                    fail(database, exc, source, None)
+                    continue
+                ready_at = time.monotonic()
+                if sending is not None:
+                    sending.result()  # como máximo una base enviándose y otra lista
+                sending = sender.submit(deliver, database, source, detail, ready_at)
+                sending_bytes = detail["fileSizeBytes"]
+        finally:
+            sender.shutdown(wait=True)
+
+        results = [delivered[name] for name in databases if name in delivered]
+        failures = [failed[name] for name in databases if name in failed]
+        first_error = next((errors[name] for name in databases if name in errors), None)
 
         self._remove_empty_work(work_dir)
         if first_error is not None and not results and all(item["stage"] == "backup" for item in failures):
             raise first_error
-        report("completed", len(databases))
+        report("completed")
         transfers = [item["transfer"] for item in results]
         return {
             "runId": run_id,
@@ -676,6 +734,7 @@ class BackupExecutor:
             "databases": results,
             "failures": failures,
             "zipSizeBytes": sum(item["sizeBytes"] for item in transfers),
+            "elapsedSeconds": round(time.monotonic() - batch_started, 1),
             "transfer": {
                 "type": str(destination.get("type")) if destination else "local",
                 "verified": not failures,
@@ -972,6 +1031,10 @@ class BackupExecutor:
             },
             on_percent=report,
         )
+        detail["timings"] = {
+            "send": transfer.pop("sendSeconds", 0),
+            "verify": transfer.pop("verifySeconds", 0),
+        }
         released = self._delete_source(source)
         self._remove_empty_work(source.parent)
         return {

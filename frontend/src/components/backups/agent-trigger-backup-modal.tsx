@@ -5,6 +5,7 @@ import { CheckCircle2, Database, Loader2, PackageCheck, Send, X, XCircle } from 
 import { DatabasePicker, type DatabaseOrder } from "@/components/backups/database-picker";
 import { useAgentJob, useAgentProfiles } from "@/hooks/useAgents";
 import { useBackupAgentJob, useBackupStatuses, useTriggerAgentBackup } from "@/hooks/useBackups";
+import { StepTimings } from "@/components/backups/step-timings";
 import { agentsService } from "@/services/agents.service";
 import { databaseDetails } from "@/services/backups.service";
 import { useBackupProgressStore } from "@/store/backup-progress.store";
@@ -71,8 +72,8 @@ function deliveryLabel(job: AgentJob | undefined, records: BackupRecord[], direc
   }
   if (direct && job?.phase === "checking_destination") return "Comprobando destino";
   if (direct) return records.every((item) => item.status === "completed") ? "Registrando respaldo directo" : "Se publica al validar cada .BAK";
-  if (job?.phase === "transferring") return `Enviando ZIP ${Math.min((job.processedUnits ?? 0) + 1, Math.max(1, records.length))} de ${Math.max(1, records.length)}`;
-  if (job?.phase === "delivered") return `${job.processedUnits ?? 0} de ${Math.max(1, records.length)} bases procesadas`;
+  if (job?.phase === "transferring") return `Enviando ZIP · ${job.processedUnits ?? 0} de ${Math.max(1, records.length)} listas`;
+  if (job?.phase === "delivered") return `${job.processedUnits ?? 0} de ${Math.max(1, records.length)} listas`;
   if (job?.phase === "archive_ready") return "ZIP validado";
   if (job?.phase === "compressing") return "Creando ZIP";
   return records.every((item) => item.status === "completed") ? "Terminando la entrega" : "Cada base se envía al validar su .BAK";
@@ -97,6 +98,7 @@ function BackupRunRow({ status }: { status: BackupRecord }) {
         </span>
         {status.fileSizeBytes ? <span className="text-crema/35">{formatBytes(status.fileSizeBytes)}</span> : null}
       </div>
+      <StepTimings timings={status.stepTimings} archiveBytes={status.archiveSizeBytes} fileBytes={status.fileSizeBytes} />
       {ready ? (
         <div className="mt-2 flex items-center gap-2 border-t border-musgo/15 pt-2 text-[10px]">
           {delivery === "delivered" || delivery === "local_ready" ? <PackageCheck size={12} className="text-green-400" /> : delivery === "failed" ? <XCircle size={12} className="text-amber-400" /> : <Send size={12} className="text-arcilla" />}

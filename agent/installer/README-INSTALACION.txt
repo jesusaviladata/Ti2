@@ -1,4 +1,4 @@
-DATA EXPRESS AGENT 0.5.4 - INSTALACION
+DATA EXPRESS AGENT 0.5.5 - INSTALACION
 ========================================
 
 NO abra DataExpressAgent.exe con doble clic.
@@ -74,8 +74,8 @@ COMPATIBILIDAD
 - Nombra los archivos Base_Fecha.bak y Base_Fecha_DIF.bak.
 - Permite administrar perfiles SQL y destinos desde el dashboard con secretos cifrados para este agente.
 - Conserva compatibilidad con agentes y perfiles 0.4.2 durante una actualizacion escalonada.
-- Procesa una base a la vez: crea el .bak, lo valida, escribe el ZIP directamente en el destino,
-  lo verifica y borra el .bak antes de empezar la siguiente.
+- Procesa base por base: crea el .bak, lo valida, escribe el ZIP directamente en el destino,
+  lo verifica y borra el .bak. Adelanta la siguiente mientras envia, solo si cabe en disco.
 - Si el envio falla, conserva el .bak de esa base para reintentar y continua con las demas.
 - Usa la compresion de SQL Server cuando la edicion la admite.
 - Acepta huellas SFTP en formato OpenSSH o Base64 con relleno.

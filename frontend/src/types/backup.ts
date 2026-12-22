@@ -9,6 +9,10 @@ export interface BackupOrigin {
   sourceLabel: string;
 }
 
+export type StepTimings = Partial<
+  Record<"backup" | "validate" | "hash" | "wait" | "send" | "verify" | "total", number>
+>;
+
 export interface BackupRecord {
   id:            string;
   tenantId?:     string;
@@ -38,6 +42,8 @@ export interface BackupRecord {
   startedAt?:    string | null;
   finishedAt?:   string | null;
   durationSecs?: number | null;
+  /** Segundos por paso; lo informa el agente desde 0.5.5. */
+  stepTimings?: StepTimings | null;
   createdAt:     string;
 }
 

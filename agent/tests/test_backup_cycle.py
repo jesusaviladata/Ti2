@@ -1,4 +1,4 @@
-"""Ciclo de respaldo por base: nunca conviven dos bases ni el .bak con un ZIP local."""
+"""Ciclo de respaldo por base: como máximo dos .bak (si caben) y nunca un ZIP local."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import json
 import os
 import socket
 import threading
+import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -107,7 +108,7 @@ def zips(folder: Path):
     return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*.zip"))
 
 
-def test_ten_databases_never_coexist_and_zip_never_touches_the_server(tmp_path):
+def test_ten_databases_keep_at_most_two_baks_and_zip_never_touches_the_server(tmp_path):
     remote = tmp_path / "respaldos"
     server = Server(tmp_path, remote)
     names = [f"Base{i:02}" for i in range(10)]
@@ -115,7 +116,7 @@ def test_ten_databases_never_coexist_and_zip_never_touches_the_server(tmp_path):
 
     result = server.run(names, progress=events.append)
 
-    assert server.max_backups == 1
+    assert server.max_backups <= 2
     assert server.local_zip_seen is False
     assert server.backups() == [] and not list(server.root.rglob(".work"))
     assert zips(remote) == [f"SRV132/2026-12-22/{n}_2026-12-22_020000.zip" for n in names]
@@ -132,6 +133,105 @@ def test_ten_databases_never_coexist_and_zip_never_touches_the_server(tmp_path):
         assert manifest["server"] == "SRV132" and manifest["databases"][0]["databaseName"] == "Base00"
     phases = [e["phase"] for e in events if e.get("database") == "Base03"]
     assert phases == ["creating_bak", "validating_bak", "backup_ready", "transferring", "delivered"]
+
+
+class Slow:
+    """Destino que no termina hasta que se le permite, para observar qué se adelanta."""
+
+    def __init__(self, server):
+        self.server = server
+        self.release = threading.Event()
+        self.created: list[str] = []
+        original = server.executor._backup_database
+
+        def sql(connection, database, *args, **kwargs):
+            self.created.append(database)
+            return original(connection, database, *args, **kwargs)
+
+        server.executor._backup_database = sql
+        gate = self
+
+        class Target(FolderTarget):
+            def open_write(self, path):
+                assert gate.release.wait(10)
+                return super().open_write(path)
+
+        server.executor._open_target = lambda _d: Target(server.remote, "smb")
+
+    def start(self, names):
+        box = {}
+        thread = threading.Thread(target=lambda: box.update(result=self.server.run(names)))
+        thread.start()
+        return thread, box
+
+
+def _until(condition, seconds=5):
+    limit = time.monotonic() + seconds
+    while not condition() and time.monotonic() < limit:
+        time.sleep(0.01)
+    return condition()
+
+
+def test_next_database_is_created_while_the_previous_is_sent(tmp_path):
+    server = Server(tmp_path, tmp_path / "respaldos")
+    slow = Slow(server)
+    thread, box = slow.start(["Base01", "Base02", "Base03"])
+    assert _until(lambda: len(slow.created) == 2)
+    time.sleep(0.2)
+    assert slow.created == ["Base01", "Base02"]  # la tercera espera: máximo dos .bak
+    assert server.backups() == ["Base01_2026-12-22.bak", "Base02_2026-12-22.bak"]
+    slow.release.set()
+    thread.join(10)
+    assert box["result"]["failures"] == [] and server.backups() == []
+
+
+@pytest.mark.parametrize("free_gb, ahead", [(115, True), (65, False)])
+def test_overlap_only_happens_when_it_fits(tmp_path, free_gb, ahead):
+    gb = 1024**3
+    sizes = {"Base01": 50 * gb, "Base02": 50 * gb}
+    server = Server(tmp_path, tmp_path / "respaldos", sizes=sizes)
+
+    def usage(_root):
+        used = 50 * gb * len(server.backups())  # cada .bak ocupa 50 GB
+        return type("U", (), {"free": free_gb * gb - used, "total": 1})()
+
+    server.executor.disk_usage = usage
+    slow = Slow(server)
+    thread, box = slow.start(["Base01", "Base02"])
+    assert _until(lambda: len(slow.created) >= 1)
+    time.sleep(0.3)
+    assert len(slow.created) == (2 if ahead else 1)
+    slow.release.set()
+    thread.join(10)
+    # Aunque no quepa por adelantado, se respalda cuando la anterior se borra.
+    assert [d["databaseName"] for d in box["result"]["databases"]] == ["Base01", "Base02"]
+    assert box["result"]["failures"] == []
+
+
+def test_every_step_is_timed(tmp_path):
+    server = Server(tmp_path, tmp_path / "respaldos")
+    original = server.executor._backup_database
+
+    def slow_sql(*args, phase, **kwargs):
+        time.sleep(0.3)
+        method = original(*args, phase=phase, **kwargs)
+        time.sleep(0.2)
+        return method
+
+    server.executor._backup_database = slow_sql
+    result = server.run(["Base01"])
+    timings = result["databases"][0]["timings"]
+    assert set(timings) == {"backup", "validate", "hash", "wait", "send", "verify", "total"}
+    assert timings["backup"] >= 0.3 and timings["validate"] >= 0.2
+    assert timings["total"] == pytest.approx(sum(v for k, v in timings.items() if k != "total"), abs=0.11)
+    assert result["elapsedSeconds"] >= 0.5
+
+
+def test_progress_never_goes_backwards(tmp_path):
+    events = []
+    Server(tmp_path, tmp_path / "respaldos").run([f"Base{i}" for i in range(6)], progress=events.append)
+    units = [event["processedUnits"] for event in events]
+    assert units == sorted(units) and units[-1] == 6
 
 
 def test_nothing_is_ever_overwritten(tmp_path):
@@ -270,7 +370,7 @@ def test_local_destination_keeps_one_zip_per_database(tmp_path):
     result = server.run(["Base01", "Base02"], destination=False)
     assert result["transfer"] == {"type": "local", "verified": True}
     assert zips(server.root) == ["2026-12-22/Base01_2026-12-22_020000.zip", "2026-12-22/Base02_2026-12-22_020000.zip"]
-    assert server.backups() == [] and server.max_backups == 1
+    assert server.backups() == [] and server.max_backups <= 2
 
 
 def test_locked_bak_is_marked_and_removed_on_next_run(tmp_path, monkeypatch):

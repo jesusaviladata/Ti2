@@ -1,5 +1,6 @@
 "use client";
 
+import { StepTimings, formatSeconds } from "@/components/backups/step-timings";
 import { useState, useCallback } from "react";
 import { ShieldCheck, RefreshCw, Trash2 } from "lucide-react";
 import { BackupStatusBadge } from "./backup-status-badge";
@@ -77,6 +78,7 @@ export function BackupList() {
             <div>
               <p className="font-sans text-sm text-crema/80 truncate">{b.databaseName}</p>
               {b.triggerReason === "full_initial_required" ? <p className="mt-0.5 text-[10px] text-amber-400/80">Full inicial requerido</p> : null}
+              <StepTimings timings={b.stepTimings} archiveBytes={b.archiveSizeBytes} fileBytes={b.fileSizeBytes} />
               {b.errorMessage && (
                 <p className="font-mono text-[10px] text-red-400/70 truncate mt-0.5">{b.errorMessage}</p>
               )}
@@ -97,7 +99,7 @@ export function BackupList() {
                 : "—"}
             </span>
             <span className="text-xs tabular-nums text-crema/30">
-              {b.durationSecs != null ? formatDuration(Math.ceil(b.durationSecs / 60)) : "—"}
+              {b.stepTimings?.total != null ? formatSeconds(b.stepTimings.total) : b.durationSecs != null ? formatDuration(Math.ceil(b.durationSecs / 60)) : "—"}
             </span>
           </div>
         ))}
