@@ -21,7 +21,7 @@ Si el nombre ya existe se usa `_2`, `_3`… Nunca se reemplaza un archivo.
 
 | Antes | Ahora |
 |---|---|
-| `.bak` de todas las bases y después un ZIP, todo en el servidor | Solo el `.bak` de la base en turno |
+| `.bak` de todas las bases y después un ZIP, ambos en el servidor | Solo el `.bak` de la base en turno |
 | El ZIP se creaba en el servidor y luego se copiaba | El ZIP se escribe directamente en el destino |
 | Requería el doble de la suma de todas las bases | Requiere el espacio de una sola base |
 
@@ -29,7 +29,7 @@ Para cada base:
 
 1. Comprueba el espacio para esa base y deja libre la reserva (10 GB por defecto).
 2. Crea el `.bak` con la compresión de SQL Server y lo valida con `RESTORE VERIFYONLY`. Si la edición no admite compresión, lo crea sin ella.
-3. Escribe el ZIP en el destino (SMB o SFTP) como archivo `.part`.
+3. Escribe el ZIP en el destino (SMB o SFTP) con un nombre temporal.
 4. Relee el ZIP completo del destino y compara su SHA-256. Solo entonces recibe su nombre final.
 5. Borra el `.bak` y continúa con la siguiente.
 
@@ -44,7 +44,7 @@ Para cada base:
 
 **Destino directo SMB** (`smb_direct`): sigue sin usar disco local. Ahora guarda en la carpeta de su servidor.
 
-## Pendiente
+## Limitaciones
 
 - El agente no borra respaldos antiguos del destino.
 - Falta una prueba de extremo a extremo con SQL Server real, incluida una restauración.
