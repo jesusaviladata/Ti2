@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
+import time
 import uuid
+from bisect import bisect_right
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .property_discovery import discover_properties, is_system_drive_root
+from .property_discovery import discover_properties, is_system_drive_root, resolve_known_properties
 from .explorer import _is_reparse_point, _safe_directory, _safe_target_name
 
 
@@ -30,6 +33,28 @@ _PROTECTED_EXTENSIONS = {
     ".pfx",
     ".config",
 }
+
+
+logger = logging.getLogger("data_express_agent")
+
+
+class _Reporter:
+    """Avisa al panel como mucho cada 2 s; si no responde, la limpieza continúa."""
+
+    def __init__(self, send: ProgressCallback | None, seconds: float = 2.0):
+        self.send = send
+        self.seconds = seconds
+        self.last = float("-inf")
+
+    def __call__(self, value: dict[str, Any], *, force: bool = False) -> None:
+        now = time.monotonic()
+        if self.send is None or (not force and now - self.last < self.seconds):
+            return
+        self.last = now
+        try:
+            self.send(value)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("No se pudo informar el avance de la limpieza: %s", type(exc).__name__)
 
 
 class CleanupError(RuntimeError):
@@ -89,61 +114,46 @@ class StructuralCleanupExecutor:
         max_properties = max(0, int(payload.get("maxProperties") or 0))
         max_files = max(0, int(payload.get("maxFiles") or 0))
         max_bytes = max(0, int(payload.get("maxBytes") or 0))
-        candidates: list[dict[str, Any]] = []
-        protected: list[dict[str, str]] = []
-        discovery = discover_properties(
-            root,
-            container=container,
-            target_folders=target_folders,
-            target_files=target_files,
-            progress=(
-                (lambda scanned, total: progress(
-                    {"phase": "discovering_properties", "processedUnits": scanned, "totalUnits": total, "foundCount": 0}
-                ))
-                if progress
-                else None
-            ),
-        )
-        properties = discovery.properties
+        min_age_days = float(payload.get("minAgeDays") or 0)
+        if not 0 <= min_age_days <= 36500:
+            raise CleanupError("MIN_AGE_INVALID", "Los dias a conservar no son validos")
+        # La firma usa siempre los cinco objetivos, aunque solo se limpien algunos.
+        signature = {
+            "target_folders": [str(item) for item in payload.get("signatureFolders") or target_folders],
+            "target_files": [str(item) for item in payload.get("signatureFiles") or target_files],
+        }
+        report = _Reporter(progress)
+        missing: list[str] = []
+        truncated = False
+        scanned = 0
+        if payload.get("properties") is not None:
+            properties, missing = resolve_known_properties(
+                root, [str(item) for item in payload["properties"]], container=container, **signature
+            )
+        else:
+            discovery = discover_properties(
+                root,
+                container=container,
+                exclude=[str(item) for item in payload.get("excludeFolders", [])],
+                progress=lambda done, total: report(
+                    {"phase": "discovering_properties", "processedUnits": done, "totalUnits": total, "foundCount": 0}
+                ),
+                **signature,
+            )
+            properties = discovery.properties
+            truncated = discovery.truncated
+            scanned = discovery.scanned_folders
         if max_properties:
             properties = properties[:max_properties]
-        summary: dict[str, dict[str, Any]] = {}
-
-        for index, item in enumerate(properties, start=1):
-            property_path = item.path
-            before = len(candidates)
-            core = self._container_path(property_path, container)
-            if core is not None:
-                for folder_name in target_folders:
-                    folder = core / folder_name
-                    if folder.is_dir() and not _is_reparse_point(folder):
-                        self._collect_files(folder, root, candidates, protected)
-                for file_name in target_files:
-                    file_path = core / file_name
-                    if (
-                        len(candidates) < self.max_candidates
-                        and file_path.is_file()
-                        and not file_path.is_symlink()
-                    ):
-                        self._append_candidate(file_path, root, candidates, protected)
-            added = candidates[before:]
-            if added:
-                summary[item.relative] = {
-                    "path": item.relative,
-                    "files": len(added),
-                    "bytes": sum(int(entry["sizeBytes"]) for entry in added),
-                }
-            if progress and (index == len(properties) or index % 25 == 0):
-                progress(
-                    {
-                        "phase": "simulating_cleanup",
-                        "processedUnits": index,
-                        "totalUnits": len(properties),
-                        "foundCount": len(candidates),
-                    }
-                )
-            if len(candidates) >= self.max_candidates:
-                break
+        rule = {
+            "containerFolder": container,
+            "targetFolders": target_folders,
+            "targetFiles": target_files,
+            "properties": [item.relative for item in properties],
+            # Fecha de corte fija: lo confirmado no cambia aunque la limpieza dure horas.
+            "cutoffNs": int((self.now().timestamp() - min_age_days * 86400) * 1e9) if min_age_days else None,
+        }
+        candidates, protected, starts, recent = self._scan(root, rule, set(), report)
 
         safety_limit = len(candidates) >= self.max_candidates
         limited = False
@@ -176,11 +186,14 @@ class StructuralCleanupExecutor:
             "containerFolder": container,
             "targetFolders": target_folders,
             "targetFiles": target_files,
+            "rule": rule,
+            "batchLimited": safety_limit or limited,
             "candidates": candidates,
         }
         manifest_hash = hashlib.sha256(_canonical(manifest)).hexdigest()
         document = {"manifest": manifest, "manifestHash": manifest_hash}
         self.simulations_dir.mkdir(parents=True, exist_ok=True)
+        self._purge_old_simulations()
         path = self.simulations_dir / f"{simulation_id}.json"
         temporary = path.with_suffix(".json.tmp")
         temporary.write_bytes(_canonical(document))
@@ -188,13 +201,8 @@ class StructuralCleanupExecutor:
         # Desglose final por propiedad, ya aplicado el corte del lote.
         by_property: dict[str, int] = {}
         bytes_by_property: dict[str, int] = {}
-        ordered = sorted(summary, key=len, reverse=True)
-        for entry in candidates:
-            relative = str(entry["relativePath"])
-            owner = next(
-                (name for name in ordered if relative == name or relative.startswith(name + os.sep)),
-                Path(relative).parts[0],
-            )
+        for position, entry in enumerate(candidates):
+            owner = self._owner(starts, position)
             by_property[owner] = by_property.get(owner, 0) + 1
             bytes_by_property[owner] = bytes_by_property.get(owner, 0) + int(entry["sizeBytes"])
         property_summary = sorted(
@@ -211,11 +219,15 @@ class StructuralCleanupExecutor:
             "root": str(root),
             "propertiesProcessed": len(properties),
             "propertiesAffected": len(by_property),
-            "byProperty": by_property,
             "propertySummary": property_summary[:300],  # el cuerpo del agente está limitado a 256 KB
-            "propertiesDiscovered": len(discovery.properties),
-            "discoveryTruncated": discovery.truncated,
-            "scannedFolders": discovery.scanned_folders,
+            "propertiesDiscovered": len(properties),
+            "propertiesClean": len(properties) - len(by_property),
+            "missingProperties": missing[:50],
+            "missingCount": len(missing),
+            "recentCount": recent,
+            "minAgeDays": min_age_days,
+            "discoveryTruncated": truncated,
+            "scannedFolders": scanned,
             "batchLimited": safety_limit or limited,
             "safetyLimit": self.max_candidates,
             "eligibleCount": len(candidates),
@@ -223,7 +235,7 @@ class StructuralCleanupExecutor:
             "protectedCount": len(protected),
             "samples": candidates[:100],
             "protected": protected[:100],
-            "truncated": safety_limit or limited or discovery.truncated,
+            "truncated": safety_limit or limited or truncated,
         }
 
     def execute_direct(
@@ -232,50 +244,165 @@ class StructuralCleanupExecutor:
         *,
         progress: ProgressCallback | None = None,
     ) -> dict[str, Any]:
-        """Delete exactly the unchanged files captured by a valid simulation."""
-        simulation_id = str(payload["simulationId"])
-        expected_hash = str(payload["manifestHash"])
-        manifest = self._load_manifest(simulation_id, expected_hash)
+        """Borra los archivos de una simulación válida que no hayan cambiado.
+
+        Con ``continueBatches`` sigue por lotes hasta terminar, usando la misma regla
+        confirmada: mismas propiedades, carpetas y fecha de corte.
+        """
+        manifest = self._load_manifest(str(payload["simulationId"]), str(payload["manifestHash"]))
         root = _safe_directory(str(manifest["root"]))
-        deleted: list[dict[str, Any]] = []
-        errors: list[dict[str, str]] = []
+        rule = manifest.get("rule")
+        report = _Reporter(progress)
         candidates = list(manifest["candidates"])
+        more = bool(manifest.get("batchLimited"))
+        keep_going = bool(payload.get("continueBatches")) and rule is not None
+        stats: dict[str, dict[str, int]] = {}
+        failed: set[str] = set()
+        errors: list[dict[str, str]] = []
+        deleted = freed = processed = rounds = 0
+        names = [str(item) for item in (rule or {}).get("properties", [])]
+        prefixes = sorted(names, key=len, reverse=True)
+        starts: list[tuple[int, str]] | None = None
 
-        for index, item in enumerate(candidates, start=1):
-            source = Path(str(item["path"]))
-            relative = Path(str(item["relativePath"]))
-            try:
-                if not _inside(source, root) or not source.is_file() or source.is_symlink():
-                    raise OSError("source changed")
-                stat = source.stat()
-                if stat.st_size != int(item["sizeBytes"]) or stat.st_mtime_ns != int(item["mtimeNs"]):
-                    raise OSError("source changed")
-                source.unlink()
-                deleted.append(
-                    {
-                        "relativePath": str(relative),
-                        "sizeBytes": int(item["sizeBytes"]),
-                    }
+        while True:
+            rounds += 1
+            round_deleted = 0
+            total = processed + len(candidates)
+            for position, item in enumerate(candidates):
+                relative = str(item["relativePath"])
+                size = int(item["sizeBytes"])
+                owner = (
+                    self._owner(starts, position)
+                    if starts is not None
+                    else self._owner_by_prefix(relative, prefixes)
                 )
-            except OSError:
-                errors.append({"relativePath": str(relative), "code": "FILE_CHANGED_OR_INACCESSIBLE"})
-            if progress and (index == len(candidates) or index % 25 == 0):
-                progress(
-                    {
-                        "phase": "deleting_logs",
-                        "processedUnits": index,
-                        "totalUnits": len(candidates),
-                        "foundCount": len(deleted),
-                    }
+                entry = stats.setdefault(owner, {"files": 0, "bytes": 0, "failed": 0})
+                source = Path(str(item["path"]))
+                try:
+                    if not _inside(source, root) or not source.is_file() or source.is_symlink():
+                        raise OSError("source changed")
+                    stat = source.stat()
+                    if stat.st_size != size or stat.st_mtime_ns != int(item["mtimeNs"]):
+                        raise OSError("source changed")
+                    source.unlink()
+                    deleted += 1
+                    round_deleted += 1
+                    freed += size
+                    entry["files"] += 1
+                    entry["bytes"] += size
+                except OSError:
+                    failed.add(str(source))
+                    entry["failed"] += 1
+                    if len(errors) < 100:
+                        errors.append({"relativePath": relative, "code": "FILE_CHANGED_OR_INACCESSIBLE"})
+                processed += 1
+                report(
+                    {"phase": "deleting_logs", "processedUnits": processed, "totalUnits": total, "foundCount": deleted}
                 )
+            if not (keep_going and more and round_deleted):
+                break
+            candidates, _protected, starts, _recent = self._scan(root, rule, failed, report)
+            more = len(candidates) >= self.max_candidates
+            if not candidates:
+                break
 
+        report(
+            {"phase": "deleting_logs", "processedUnits": processed, "totalUnits": processed, "foundCount": deleted},
+            force=True,
+        )
+        complete = not more
+        by_property = sorted(
+            ({"path": name, **values} for name, values in stats.items()),
+            key=lambda value: (-value["bytes"], value["path"].casefold()),
+        )
+        dirty = {name for name, values in stats.items() if values["failed"]}
         return {
-            "deletedCount": len(deleted),
-            "bytesDeleted": sum(int(item["sizeBytes"]) for item in deleted),
-            "failedCount": len(errors),
-            "errors": errors[:100],
+            "deletedCount": deleted,
+            "bytesDeleted": freed,
+            "failedCount": len(failed),
+            "errors": errors,
             "root": str(root),
+            "rounds": rounds,
+            "complete": complete,
+            "byProperty": by_property[:300],
+            # Sin pendientes con esta regla: no hace falta volver a proponerlas pronto.
+            "cleanedProperties": [name for name in names if name not in dirty] if complete else [],
         }
+
+    def run_scheduled(
+        self, payload: dict[str, Any], *, progress: ProgressCallback | None = None
+    ) -> dict[str, Any]:
+        """Limpieza programada: simula y ejecuta con la misma regla, sin intervención."""
+        if payload.get("properties") is None or not float(payload.get("minAgeDays") or 0) >= 1:
+            raise CleanupError(
+                "SCHEDULE_RULE_REQUIRED", "La limpieza programada necesita propiedades aprobadas y dias a conservar"
+            )
+        simulation = self.simulate(payload, progress=progress)
+        result = self.execute_direct(
+            {
+                "simulationId": simulation["simulationId"],
+                "manifestHash": simulation["manifestHash"],
+                "continueBatches": True,
+            },
+            progress=progress,
+        )
+        keep = ("recentCount", "protectedCount", "missingCount", "missingProperties", "minAgeDays")
+        return {**result, **{key: simulation[key] for key in keep}}
+
+    def _scan(
+        self, root: Path, rule: dict[str, Any], skip: set[str], report: _Reporter
+    ) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[tuple[int, str]], int]:
+        """Reúne candidatos en orden de propiedad. ``starts`` marca dónde empieza cada una."""
+        candidates: list[dict[str, Any]] = []
+        protected: list[dict[str, str]] = []
+        starts: list[tuple[int, str]] = []
+        filters = {"cutoff": rule.get("cutoffNs"), "skip": skip, "recent": 0}
+        names = rule["properties"]
+        for index, relative in enumerate(names, start=1):
+            starts.append((len(candidates), relative))
+            core = self._container_path(root / relative, rule["containerFolder"])
+            if core is not None:
+                for folder_name in rule["targetFolders"]:
+                    folder = core / folder_name
+                    if folder.is_dir() and not _is_reparse_point(folder):
+                        self._collect_files(folder, root, candidates, protected, filters)
+                for file_name in rule["targetFiles"]:
+                    file_path = core / file_name
+                    if (
+                        len(candidates) < self.max_candidates
+                        and file_path.is_file()
+                        and not file_path.is_symlink()
+                    ):
+                        self._append_candidate(file_path, root, candidates, protected, filters)
+            report(
+                {
+                    "phase": "simulating_cleanup",
+                    "processedUnits": index,
+                    "totalUnits": len(names),
+                    "foundCount": len(candidates),
+                },
+                force=index == len(names),
+            )
+            if len(candidates) >= self.max_candidates:
+                break
+        return candidates, protected, starts, int(filters["recent"])
+
+    @staticmethod
+    def _owner(starts: list[tuple[int, str]], position: int) -> str:
+        return starts[bisect_right(starts, position, key=lambda value: value[0]) - 1][1]
+
+    @staticmethod
+    def _owner_by_prefix(relative: str, prefixes: list[str]) -> str:
+        return next((name for name in prefixes if relative.startswith(name + os.sep)), Path(relative).parts[0])
+
+    def _purge_old_simulations(self) -> None:
+        limit = time.time() - 86400
+        for path in self.simulations_dir.glob("*.json"):
+            try:
+                if path.stat().st_mtime < limit:
+                    path.unlink()
+            except OSError:
+                continue
 
     def execute_quarantine(
         self,
@@ -398,6 +525,7 @@ class StructuralCleanupExecutor:
         root: Path,
         candidates: list[dict[str, Any]],
         protected: list[dict[str, str]],
+        filters: dict[str, Any],
     ) -> None:
         for current, directory_names, file_names in os.walk(folder, followlinks=False):
             current_path = Path(current)
@@ -409,7 +537,7 @@ class StructuralCleanupExecutor:
             for file_name in sorted(file_names, key=str.casefold):
                 if len(candidates) >= self.max_candidates:
                     return
-                self._append_candidate(current_path / file_name, root, candidates, protected)
+                self._append_candidate(current_path / file_name, root, candidates, protected, filters)
 
     @staticmethod
     def _append_candidate(
@@ -417,6 +545,7 @@ class StructuralCleanupExecutor:
         root: Path,
         candidates: list[dict[str, Any]],
         protected: list[dict[str, str]],
+        filters: dict[str, Any],
     ) -> None:
         if path.is_symlink() or not _inside(path, root):
             return
@@ -426,6 +555,11 @@ class StructuralCleanupExecutor:
         try:
             stat = path.stat()
         except OSError:
+            return
+        if filters["cutoff"] is not None and stat.st_mtime_ns > filters["cutoff"]:
+            filters["recent"] += 1
+            return
+        if str(path) in filters["skip"]:
             return
         candidates.append(
             {

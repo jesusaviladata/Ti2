@@ -10,6 +10,13 @@ from app.models.operations import BackgroundJob, RemoteAgent, RemoteServer
 from app.repositories.agent_admin_repository import AgentAdminRepository
 from app.repositories.agent_repository import AgentRepository
 from app.repositories.cleanup_repository import tenant_uuid
+from app.services.agent_cleanup_service import (
+    apply_validation,
+    clean_exclusions,
+    public_settings,
+    require_rule_support,
+    simulation_rule,
+)
 from app.services.agent_command_service import AgentCommandService, canonical_json
 
 
@@ -22,15 +29,17 @@ def configuration_hash(
     root: str,
     target_folders: list[str],
     target_files: list[str],
+    exclude_folders: list[str] | None = None,
 ) -> str:
-    body = canonical_json(
-        {
-            "agentId": agent_id,
-            "root": root.strip(),
-            "targetFiles": target_files,
-            "targetFolders": target_folders,
-        }
-    )
+    value: dict[str, Any] = {
+        "agentId": agent_id,
+        "root": root.strip(),
+        "targetFiles": target_files,
+        "targetFolders": target_folders,
+    }
+    if exclude_folders:
+        value["excludeFolders"] = exclude_folders
+    body = canonical_json(value)
     return hashlib.sha256(body).hexdigest()
 
 
@@ -81,10 +90,12 @@ class AgentAdminService:
         root: str,
         target_folders: list[str],
         target_files: list[str],
+        exclude_folders: list[str] | None = None,
     ) -> BackgroundJob:
         agent = await self._active_agent(tenant_id, agent_id)
+        exclude = clean_exclusions(exclude_folders)
         config_hash = configuration_hash(
-            agent_id, root, target_folders, target_files
+            agent_id, root, target_folders, target_files, exclude
         )
         job = BackgroundJob(
             tenant_id=agent.tenant_id,
@@ -103,6 +114,7 @@ class AgentAdminService:
                 "root": root,
                 "targetFolders": target_folders,
                 "targetFiles": target_files,
+                "excludeFolders": exclude,
                 "configurationHash": config_hash,
             },
             idempotency_key=f"validate:{job.id}",
@@ -123,6 +135,7 @@ class AgentAdminService:
     ) -> BackgroundJob:
         agent = await self._active_agent(tenant_id, agent_id)
         server = await self._configured_server(tenant_id, agent, server_id)
+        require_rule_support(agent)
         job = BackgroundJob(
             tenant_id=agent.tenant_id,
             kind="agent_cleanup_simulation",
@@ -137,10 +150,8 @@ class AgentAdminService:
             agent_id=agent_id,
             command_type="simulate_structural_cleanup",
             payload={
-                "root": server.base_path,
+                **simulation_rule(server),
                 "containerFolder": container_folder,
-                "targetFolders": server.target_folders,
-                "targetFiles": server.target_files,
                 "maxProperties": max_properties,
                 "maxFiles": max_files,
                 "maxBytes": max_bytes,
@@ -276,6 +287,7 @@ class AgentAdminService:
         target_files: list[str],
         validation_job_id: str,
         server_id: str | None,
+        exclude_folders: list[str] | None = None,
     ) -> RemoteServer:
         agent = await self._active_agent(tenant_id, agent_id)
         job = await self.admin_repo.get_job(tenant_id, validation_job_id)
@@ -290,8 +302,9 @@ class AgentAdminService:
                 code="AGENT_VALIDATION_REQUIRED",
             )
         command = await self.admin_repo.get_command_for_job(job.id)
+        exclude = clean_exclusions(exclude_folders)
         expected_hash = configuration_hash(
-            agent_id, root, target_folders, target_files
+            agent_id, root, target_folders, target_files, exclude
         )
         if (
             command is None
@@ -307,6 +320,7 @@ class AgentAdminService:
             server = await self.admin_repo.get_server(tenant_id, server_id)
             if server is None:
                 raise NotFoundError("Servidor")
+        previous_root = server.base_path if server is not None else None
         if server is None:
             server = RemoteServer(
                 tenant_id=tenant_uuid(tenant_id),
@@ -337,6 +351,7 @@ class AgentAdminService:
             server.config_revision += 1
             server.configuration_hash = expected_hash
             server.validated_at = datetime.now(timezone.utc)
+        apply_validation(server, dict(job.result or {}), exclude, root_changed=previous_root != root.strip())
         await self.db.flush()
         return server
 
@@ -395,5 +410,6 @@ def server_payload(server: RemoteServer) -> dict[str, Any]:
         "configRevision": server.config_revision,
         "configurationHash": server.configuration_hash,
         "validatedAt": server.validated_at.isoformat() if server.validated_at else None,
+        "cleanup": public_settings(server),
     }
 

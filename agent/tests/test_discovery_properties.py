@@ -59,13 +59,15 @@ def test_depth_limit_stops_descent(tmp_path):
     assert [item.relative.replace("\\", "/") for item in result.properties] == ["Publicaciones/DX"]
 
 
-def test_first_level_of_a_property_folder_keeps_historic_behaviour(tmp_path):
-    (tmp_path / "Hotel Sur" / "cOrE").mkdir(parents=True)  # core vacío
+def test_first_level_also_requires_the_signature(tmp_path):
+    """Raíz D:\\Aplicaciones: OtraApp\\core\\Log no debe limpiarse."""
+    (tmp_path / "OtraApp" / "cOrE" / "Log").mkdir(parents=True)
     _ipsofactu(tmp_path / "Hotel Norte")
 
     result = discover_properties(tmp_path, target_folders=FOLDERS, target_files=FILES)
 
-    assert [item.relative for item in result.properties] == ["Hotel Norte", "Hotel Sur"]
+    assert [item.relative for item in result.properties] == ["Hotel Norte"]
+    assert result.doubtful == ["OtraApp"]
 
 
 def test_does_not_descend_into_a_property(tmp_path):

@@ -59,6 +59,16 @@ def _safe_directory(path_value: str) -> Path:
     return resolved
 
 
+def _bounded(paths: list[str], limit: int = 150_000) -> list[str]:
+    """El cuerpo del agente admite 256 KB; se deja margen para el resto del resultado."""
+    total = 0
+    for index, path in enumerate(paths):
+        total += len(path.encode("utf-8")) + 6
+        if total > limit:
+            return paths[:index]
+    return paths
+
+
 def _windows_drives() -> Iterable[str]:
     if os.name != "nt":
         return []
@@ -74,7 +84,7 @@ class WindowsExplorer:
         *,
         drive_provider: Callable[[], Iterable[str]] | None = None,
         max_entries: int = 5000,
-        max_validation_seconds: int = 300,  # una unidad completa (D:\) puede tener miles de carpetas
+        max_validation_seconds: int = 900,  # una unidad completa (D:\) puede tener miles de carpetas
     ):
         self.drive_provider = drive_provider or _windows_drives
         self.max_entries = max_entries
@@ -116,6 +126,7 @@ class WindowsExplorer:
         *,
         target_folders: list[str],
         target_files: list[str],
+        exclude: list[str] | None = None,
         progress: Callable[[int, int], None] | None = None,
     ) -> dict[str, Any]:
         from .property_discovery import discover_properties, is_system_drive_root
@@ -135,6 +146,7 @@ class WindowsExplorer:
                 target_folders=folders,
                 target_files=files,
                 max_seconds=self.max_validation_seconds,
+                exclude=exclude,
                 progress=progress,
             )
         except PermissionError as exc:
@@ -198,6 +210,14 @@ class WindowsExplorer:
             "propertiesWithoutCore": 0,
             "propertiesWithWeb": with_web,
             "properties": listed,
+            # Lista completa y compacta: se guarda al aprobar la raíz y evita repetir la búsqueda.
+            "propertyPaths": _bounded([item.relative for item in discovery.properties]),
+            "doubtful": discovery.doubtful[:50],
+            "doubtfulCount": len(discovery.doubtful),
+            "topFolders": [
+                {"name": name, "scanned": count}
+                for name, count in sorted(discovery.scanned_by_top.items(), key=lambda pair: -pair[1])[:30]
+            ],
             "propertiesListTruncated": len(discovery.properties) > len(listed),
             "scannedFolders": discovery.scanned_folders,
             "maxDepth": max((item.depth for item in discovery.properties), default=0),

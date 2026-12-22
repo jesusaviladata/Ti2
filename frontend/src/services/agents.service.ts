@@ -32,16 +32,17 @@ export const agentsService = {
   createDatabaseCatalog: (agentId: string, sqlProfileId: string) =>
     api.post<{ jobId: string }>(`/api/v1/agents/${agentId}/database-catalogs`, { sqlProfileId }).then((response) => response.data),
 
-  validateRoot: (agentId: string, root: string) =>
+  validateRoot: (agentId: string, root: string, excludeFolders: string[] = []) =>
     api.post<{ jobId: string }>(`/api/v1/agents/${agentId}/validate`, {
       root,
+      excludeFolders,
       targetFolders: ["Log", "LogSec", "LogsRadian", "Respuesta"],
       targetFiles: ["BD_log.txt"],
     }).then((response) => response.data),
 
   saveConfiguration: (
     agentId: string,
-    body: { name: string; root: string; validationJobId: string; serverId?: string },
+    body: { name: string; root: string; validationJobId: string; serverId?: string; excludeFolders?: string[] },
   ) =>
     api.put<AgentConfiguration>(`/api/v1/agents/${agentId}/configuration`, {
       ...body,

@@ -1,3 +1,37 @@
+export interface AgentCleanupSchedule {
+  enabled: boolean;
+  weekdays: number[];
+  localTime: string;
+  timezone: string;
+}
+
+export interface AgentCleanupSettings {
+  targets: string[];
+  minAgeDays: number;
+  excludeFolders: string[];
+  propertyCount: number;
+  propertiesSaved: boolean;
+  complete: boolean;
+  recentlyCleaned: number;
+  recentDays: number;
+  schedule: AgentCleanupSchedule;
+  nextRunAt: string | null;
+}
+
+export interface AgentCleanupExecution {
+  id: string;
+  kind: "manual" | "scheduled";
+  status: string;
+  startedAt: string;
+  finishedAt: string | null;
+  deletedCount: number;
+  bytesDeleted: number;
+  failedCount: number;
+  complete: boolean | null;
+  error: string | null;
+  byProperty: { path: string; files: number; bytes: number; failed: number }[];
+}
+
 export interface AgentConfiguration {
   id: string;
   name: string;
@@ -9,6 +43,7 @@ export interface AgentConfiguration {
   configRevision: number;
   configurationHash: string | null;
   validatedAt: string | null;
+  cleanup?: AgentCleanupSettings;
 }
 
 export interface AgentRecord {

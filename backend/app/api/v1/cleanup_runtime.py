@@ -10,6 +10,8 @@ from app.core.capabilities import Capability, require_capabilities
 from app.core.database import get_db
 from app.models.user import User
 from app.services.cleanup_service import CleanupService
+from app.services.agent_cleanup_scheduler import sync_cleanup_schedule
+from app.services.agent_cleanup_service import AgentCleanupSettingsService, public_settings
 from app.services.agent_operation_service import AgentOperationService
 
 
@@ -61,6 +63,24 @@ class ExecuteBody(BaseModel):
 
 class AgentCleanupSimulationBody(BaseModel):
     agent_id: str = Field(alias="agentId")
+    include_recent: bool = Field(False, alias="includeRecent")
+
+    model_config = {"populate_by_name": True, "extra": "forbid"}
+
+
+class AgentCleanupScheduleBody(BaseModel):
+    enabled: bool = False
+    weekdays: list[int] = Field(default_factory=lambda: [6], max_length=7)
+    local_time: str = Field("03:00", alias="localTime")
+    timezone: str = Field("America/Mexico_City", max_length=64)
+
+    model_config = {"populate_by_name": True, "extra": "forbid"}
+
+
+class AgentCleanupSettingsBody(BaseModel):
+    min_age_days: int = Field(alias="minAgeDays", ge=0, le=3650)
+    targets: list[str] = Field(min_length=1, max_length=5)
+    schedule: AgentCleanupScheduleBody
 
     model_config = {"populate_by_name": True, "extra": "forbid"}
 
@@ -195,10 +215,40 @@ async def create_agent_cleanup_simulation(
     db: AsyncSession = Depends(get_db),
 ):
     job = await AgentOperationService(db).start_cleanup_simulation(
-        str(current_user.tenant_id), body.agent_id
+        str(current_user.tenant_id), body.agent_id, include_recent=body.include_recent
     )
     await db.commit()
     return {"jobId": str(job.id)}
+
+
+@router.put("/agent/{agent_id}/settings")
+async def update_agent_cleanup_settings(
+    agent_id: str,
+    body: AgentCleanupSettingsBody,
+    current_user: User = Depends(manage_cleanup),
+    db: AsyncSession = Depends(get_db),
+):
+    server = await AgentCleanupSettingsService(db).update(
+        str(current_user.tenant_id),
+        agent_id,
+        min_age_days=body.min_age_days,
+        targets=body.targets,
+        schedule=body.schedule.model_dump(by_alias=True),
+        user_id=str(current_user.id),
+    )
+    await db.commit()
+    sync_cleanup_schedule(server)
+    return public_settings(server)
+
+
+@router.get("/agent/{agent_id}/executions")
+async def list_agent_cleanup_executions(
+    agent_id: str,
+    current_user: User = Depends(read_cleanup),
+    db: AsyncSession = Depends(get_db),
+):
+    items = await AgentCleanupSettingsService(db).executions(str(current_user.tenant_id), agent_id)
+    return {"items": items, "total": len(items)}
 
 
 @router.post("/agent/executions", status_code=status.HTTP_202_ACCEPTED)
