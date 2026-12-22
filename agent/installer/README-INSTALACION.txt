@@ -1,4 +1,4 @@
-DATA EXPRESS AGENT 0.5.2 - INSTALACION
+DATA EXPRESS AGENT 0.5.6 - INSTALACION
 ========================================
 
 NO abra DataExpressAgent.exe con doble clic.
@@ -69,20 +69,36 @@ COMPATIBILIDAD
 - Reporta capacidad de los discos y bloquea el inicio si invadiria la reserva critica.
 - Permite Full directo a SMB para bases grandes, sin ZIP ni copia temporal local.
 - Incluye motor piloto de archivos Full, incremental y diferencial para local y SMB.
-- Guarda Full directamente en Fecha\Backup_Fecha.zip y diferencial en Fecha\DIFERENCIAL\Backup_Fecha.zip.
+- Crea un ZIP por base en Servidor\Fecha\Base_Fecha_Hora.zip (DIFERENCIAL y LOG en su carpeta).
+  Nunca reemplaza un ZIP existente.
 - Nombra los archivos Base_Fecha.bak y Base_Fecha_DIF.bak.
 - Permite administrar perfiles SQL y destinos desde el dashboard con secretos cifrados para este agente.
 - Conserva compatibilidad con agentes y perfiles 0.4.2 durante una actualizacion escalonada.
-- Usa una carpeta temporal por lote y elimina los .bak despues de validar y transferir el ZIP.
-- Si la compresion o transferencia falla, conserva los .bak temporales para recuperacion.
-- Usa compresion ZIP rapida para reducir el tiempo de CPU.
+- Procesa base por base: crea el .bak, lo valida, escribe el ZIP directamente en el destino,
+  lo verifica y borra el .bak. Adelanta la siguiente mientras envia, solo si cabe en disco.
+- Si el envio falla, conserva el .bak de esa base para reintentar y continua con las demas.
+- Usa la compresion de SQL Server cuando la edicion la admite.
 - Acepta huellas SFTP en formato OpenSSH o Base64 con relleno.
 - Permite eliminar directamente los logs estructurales validados por una simulacion,
   con limites por cantidad y tamano y omision de archivos cambiados o inaccesibles.
 - Guarda los archivos internos con nombres legibles, por ejemplo BASE_FULL.bak,
   sin agregar el identificador tecnico del lote despues del tipo de backup.
-- Marca el backup como completado al terminar la validacion y transferencia del ZIP;
-  la eliminacion de los .bak temporales continua en segundo plano y se reintenta.
+
+COMPROBADOR EN EL SERVIDOR DE RESPALDOS (opcional, recomendado en redes lentas)
+
+Evita traer cada ZIP de vuelta por la red para comprobarlo. Copie esta carpeta al servidor
+de RESPALDOS y ejecute ahi, no en el servidor del agente:
+
+  Instalar-Comprobador-Respaldos.cmd
+
+- Pide la ruta LOCAL de la misma carpeta que usa como destino (por ejemplo E:\Respaldos).
+- Registra la tarea programada DataExpress-Comprobador con la cuenta LOCAL SERVICE, que
+  solo puede leer los respaldos. No abre puertos ni guarda contrasenas.
+- Al terminar hace una prueba real y avisa si no responde.
+- Para quitarlo: .\installer\Install-BackupVerifier.ps1 -Uninstall
+- Si el comprobador no responde, el agente comprueba por la red como siempre.
+- Con destinos SFTP en Linux no se instala nada: el agente usa sha256sum si la cuenta puede
+  ejecutar comandos.
 
 ACTUALIZACION DE UNA INSTALACION EXISTENTE
 

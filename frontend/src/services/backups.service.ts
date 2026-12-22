@@ -1,6 +1,13 @@
 import api from "@/lib/api";
-import type { AgentBackupPlan, AgentJob, BackupAgent, BackupRecord, BackupListResponse, DatabasesResponse } from "@/types/backup";
+import type { AgentBackupPlan, AgentJob, BackupAgent, BackupRecord, BackupListResponse, DatabaseInfo, DatabasesResponse } from "@/types/backup";
 import type { ConnectionPayload } from "@/types/connection";
+
+/** Une los nombres con su tamaño; los agentes anteriores solo envían nombres. */
+export function databaseDetails(result?: Record<string, unknown>): DatabaseInfo[] {
+  const details = (result?.databaseDetails as DatabaseInfo[] | undefined) ?? [];
+  if (details.length) return details;
+  return ((result?.databases as string[] | undefined) ?? []).map((name) => ({ name, sizeBytes: null }));
+}
 
 export const backupsService = {
   async listBackups(skip = 0, limit = 50): Promise<BackupListResponse> {
@@ -45,6 +52,7 @@ export const backupsService = {
       if (job.status === "completed") {
         return {
           databases: (job.result?.databases as string[]) ?? [],
+          databaseDetails: databaseDetails(job.result ?? undefined),
           connected: true,
         };
       }

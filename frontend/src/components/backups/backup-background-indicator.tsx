@@ -15,26 +15,39 @@ function getAgentProgress(job?: {
 }, backups: BackupRecord[] = []) {
   if (!job) return { percent: 6, label: "Conectando…", done: false, failed: false };
   const total = Math.max(1, job.totalUnits);
-  if (job.status === "completed") return { percent: 100, label: "Backup completado", done: true, failed: false };
+  if (job.status === "completed") {
+    const failures = backups.filter((backup) => backup.status === "failed" || backup.deliveryStatus === "failed").length;
+    return failures
+      ? { percent: 100, label: `Terminó con ${failures} fallo${failures === 1 ? "" : "s"}`, done: true, failed: true }
+      : { percent: 100, label: "Backup completado", done: true, failed: false };
+  }
   if (job.status === "failed" || job.status === "cancelled") {
     const bakReady = backups.length > 0 && backups.every((backup) => backup.status === "completed");
     return { percent: 100, label: bakReady ? "Entrega fallida" : "Backup fallido", done: true, failed: true };
   }
   if (job.phase === "compressing") return { percent: 86, label: "Creando ZIP…", done: false, failed: false };
   if (job.phase === "archive_ready") return { percent: 91, label: "ZIP validado…", done: false, failed: false };
-  if (job.phase === "transferring") return { percent: 96, label: "Enviando al destino…", done: false, failed: false };
+  if (["transferring", "delivered", "database_failed"].includes(job.phase)) {
+    const completed = Math.min(job.processedUnits, total);
+    const fraction = job.phase === "transferring" ? 0.8 : 0;
+    return {
+      percent: Math.min(98, Math.max(10, Math.round(10 + ((completed + fraction) / total) * 88))),
+      label: job.phase === "transferring" ? `Enviando ZIP · ${completed} de ${total} listas` : `${completed} de ${total} listas`,
+      done: false,
+      failed: false,
+    };
+  }
   if (job.phase === "cleaning_up") return { percent: 99, label: "Liberando temporales…", done: false, failed: false };
   if (["backing_up", "creating_bak", "validating_bak", "backup_ready"].includes(job.phase)) {
     const completed = Math.min(job.processedUnits, total);
     const phaseFraction = job.phase === "validating_bak" ? 0.75 : job.phase === "backup_ready" ? 1 : 0.25;
-    const activeBase = Math.min(completed + 1, total);
     const label = job.phase === "validating_bak"
-      ? `Validando base ${activeBase} de ${total}`
+      ? `Validando .BAK · ${completed} de ${total} listas`
       : job.phase === "backup_ready"
-        ? `${completed} de ${total} .BAK validados`
-        : `Creando .BAK ${activeBase} de ${total}`;
+        ? `.BAK validado · ${completed} de ${total} listas`
+        : `Creando .BAK · ${completed} de ${total} listas`;
     return {
-      percent: Math.min(80, Math.max(10, Math.round(10 + ((completed + phaseFraction) / total) * 70))),
+      percent: Math.min(98, Math.max(10, Math.round(10 + ((completed + phaseFraction * 0.6) / total) * 88))),
       label,
       done: false,
       failed: false,

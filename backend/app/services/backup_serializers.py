@@ -7,6 +7,10 @@ def serialize_backup(item: Backup) -> dict:
     duration = None
     if item.started_at and item.finished_at:
         duration = int((item.finished_at - item.started_at).total_seconds())
+    timings = item.step_timings or None
+    if timings and timings.get("total") is not None:
+        # Incluye el envío; sin esto la duración sería solo la del .bak.
+        duration = int(timings["total"])
     return {
         "id": str(item.id),
         "tenantId": str(item.tenant_id),
@@ -36,5 +40,6 @@ def serialize_backup(item: Backup) -> dict:
         "startedAt": item.started_at.isoformat() if item.started_at else None,
         "finishedAt": item.finished_at.isoformat() if item.finished_at else None,
         "durationSecs": duration,
+        "stepTimings": timings,
         "createdAt": item.created_at.isoformat(),
     }

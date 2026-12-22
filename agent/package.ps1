@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$WinSWPath,
-    [string]$Version = "0.5.2",
+    [string]$Version = "0.5.6",
     [Parameter(Mandatory = $true)][ValidatePattern('^https://')][string]$ControlPlaneUrl,
     [Parameter(Mandatory = $true)][string]$CommandSigningPublicKey,
     [Parameter(Mandatory = $true)][string]$CommandSigningKeyId,
@@ -57,6 +57,7 @@ Copy-Item -Force -LiteralPath $releaseNotesSource (Join-Path $packageRoot "CAMBI
 Copy-Item -Force -LiteralPath $quickInstallerSource (Join-Path $packageRoot "Instalar-DataExpressAgent.cmd")
 Copy-Item -Recurse -Force -LiteralPath $specsSource (Join-Path $packageRoot "specs")
 Set-Content -Encoding ASCII (Join-Path $packageRoot "VERSION.txt") $Version
+Copy-Item -Force -LiteralPath (Join-Path $agentRoot "Instalar-Comprobador-Respaldos.cmd") $packageRoot
 
 $bootstrap = [ordered]@{
     schemaVersion = 1

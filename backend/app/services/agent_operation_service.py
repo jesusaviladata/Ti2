@@ -262,6 +262,10 @@ class AgentOperationService:
             )
         )
         run_backups = list(original.scalars().all())
+        # Ciclo por base: se conserva el .bak de cada base que no se pudo enviar.
+        per_database = backup.archive_path.lower().endswith((".bak", ".trn"))
+        if per_database:
+            run_backups = [backup]
         sql_profile_id = ""
         commands = await self.db.execute(
             select(AgentCommand).where(
@@ -291,6 +295,15 @@ class AgentOperationService:
                 "destinationProfileId": backup.delivery_profile_id,
                 "zipPath": backup.archive_path,
                 "zipSha256": backup.archive_sha256,
+                **(
+                    {
+                        "databaseName": backup.database_name,
+                        "backupType": backup.backup_type.value,
+                        "origin": backup.origin_snapshot or {},
+                    }
+                    if per_database
+                    else {}
+                ),
                 "backupIds": {item.database_name: str(item.id) for item in run_backups},
             },
             idempotency_key=f"backup-delivery-retry:{job.id}",

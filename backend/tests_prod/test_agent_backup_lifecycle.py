@@ -147,3 +147,116 @@ async def test_direct_backup_completion_does_not_require_zip_fields():
     assert item.delivery_phase == "direct_ready"
     assert item.file_path.endswith("Ipsofactu_2026-08-21.bak")
     assert item.archive_path is None
+
+
+# ── Ciclo por base (agente 0.5.3): cada base tiene su propia entrega ──
+
+
+def named(name):
+    item = backup()
+    item.database_name = name
+    return item
+
+
+def delivered(name):
+    return {
+        "databaseName": name, "fileName": f"{name}_2026-12-22.bak", "fileSizeBytes": 10, "fileSha256": "a" * 64,
+        "verificationMethod": "restore_verifyonly",
+        "transfer": {"type": "smb", "path": rf"\\nas\r\SRV\2026-12-22\{name}.zip", "sizeBytes": 5, "sha256": "b" * 64},
+    }
+
+
+def undelivered(name):
+    return {
+        "databaseName": name, "stage": "delivery", "code": "DELIVERY_FAILED", "message": "destino lleno",
+        "sourcePath": rf"D:\2026-12-22\.work\run-1\{name}_2026-12-22.bak", "fileSizeBytes": 10, "fileSha256": "c" * 64,
+    }
+
+
+@pytest.mark.asyncio
+async def test_sequential_progress_only_touches_the_current_database():
+    first, second = named("A"), named("B")
+    service = LifecycleService([first, second])
+
+    async def progress(phase, database, details):
+        await service._project_backup_progress(
+            command(), phase=phase, database=database, details=details, processed_units=0, total_units=2
+        )
+
+    await progress("backup_ready", "A", {"fileName": "A.bak"})
+    await progress("transferring", "A", {"percent": 40})
+    assert (first.delivery_phase, first.delivery_progress) == ("transferring", 40)
+    assert second.status == BackupStatus.running and second.delivery_status == "pending"
+    await progress("delivered", "A", delivered("A"))
+    await progress("transferring", "B", {"percent": 10})
+    assert first.delivery_status == "delivered" and first.archive_path.endswith("A.zip")
+    # Si después el lote se interrumpe, lo ya entregado no se marca como fallido.
+    await service._project_backup_failure(command(), "agente reiniciado", datetime.now(timezone.utc))
+    assert first.delivery_status == "delivered" and second.status == BackupStatus.failed
+
+
+@pytest.mark.asyncio
+async def test_sequential_completion_reports_each_database_separately():
+    ok, late, bad = named("A"), named("B"), named("C")
+    service = LifecycleService([ok, late, bad])
+    result = {
+        "deliveryMode": "sequential",
+        "databases": [delivered("A")],
+        "failures": [undelivered("B"), {"databaseName": "C", "stage": "backup", "message": "sin espacio"}],
+        "transfer": {"type": "smb", "verified": False},
+    }
+    await service._project_backup_complete(command(), result, datetime.now(timezone.utc))
+    assert ok.delivery_status == "delivered" and ok.archive_sha256 == "b" * 64
+    assert late.status == BackupStatus.completed and late.delivery_status == "failed"
+    assert late.archive_path.endswith(".bak") and late.archive_sha256 == "c" * 64  # permite reintentar
+    assert bad.status == BackupStatus.failed and bad.error_message == "sin espacio"
+
+    added = []
+    service.db.add = added.append
+    service._create_backup_success_notification(command(), result)
+    assert added[0].kind == "backup_fail" and "1 correctas y 2 con fallo: B, C" in added[0].message
+
+
+@pytest.mark.asyncio
+async def test_retry_of_one_database_does_not_touch_the_others():
+    first, second = named("A"), named("B")
+    first.status = second.status = BackupStatus.completed
+    first.delivery_status, second.delivery_status = "delivered", "processing"
+
+    class Db(FakeDb):
+        async def execute(self, _query):
+            scalars = type("S", (), {"all": lambda self: [first, second]})()
+            return type("R", (), {"scalars": lambda self: scalars})()
+
+    service = AgentCommandService(Db(), repo=None)
+    retry = command("retry_backup_delivery")
+    retry.payload = {"runId": "run-1", "databaseName": "B"}
+    assert await service._backups_for_command(retry) == [second]
+    await service._project_backup_complete(
+        retry, {"deliveryMode": "sequential", "databases": [delivered("B")], "failures": []}, datetime.now(timezone.utc)
+    )
+    assert second.delivery_status == "delivered" and second.archive_path.endswith("B.zip")
+
+
+@pytest.mark.asyncio
+async def test_step_timings_are_stored_and_kept_on_delivery_retry():
+    item = named("A")
+    service = LifecycleService([item])
+    failed = {**undelivered("A"), "timings": {"backup": 60, "validate": 20.5, "hash": 10, "wait": 0, "mal": 1, "send": -5}}
+    await service._project_backup_complete(
+        command(), {"deliveryMode": "sequential", "databases": [], "failures": [failed]}, datetime.now(timezone.utc)
+    )
+    assert item.step_timings == {"backup": 60, "validate": 20.5, "hash": 10, "wait": 0}
+    retry = {**delivered("A"), "timings": {"send": 30, "verify": 25}}
+    retry["transfer"]["verifiedAt"] = "destination"
+    await service._project_backup_complete(
+        command("retry_backup_delivery"),
+        {"deliveryMode": "sequential", "databases": [retry], "failures": []}, datetime.now(timezone.utc),
+    )
+    assert item.step_timings["total"] == 145.5 and item.step_timings["verifiedAt"] == "destination"
+
+    from app.services.backup_serializers import serialize_backup
+
+    item.created_at = datetime.now(timezone.utc)
+    data = serialize_backup(item)
+    assert data["durationSecs"] == 145 and data["stepTimings"]["send"] == 30
