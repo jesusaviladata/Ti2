@@ -92,7 +92,14 @@ export interface AgentBackupPlan {
   createdAt: string;
 }
 
+/** Base informada por el agente. `sizeBytes` es null con agentes anteriores a 0.5.4. */
+export interface DatabaseInfo {
+  name: string;
+  sizeBytes: number | null;
+}
+
 export interface DatabasesResponse {
+  databaseDetails?: DatabaseInfo[];
   databases: string[];
   connected: boolean;
   error?:    string;

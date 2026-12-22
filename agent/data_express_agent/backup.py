@@ -321,14 +321,30 @@ class BackupExecutor:
                     "SELECT name FROM sys.databases "
                     "WHERE database_id > 4 AND state_desc = 'ONLINE' ORDER BY name"
                 ).fetchall()
+                sizes = self._data_file_bytes(connection)
         except BackupError:
             raise
         except Exception as exc:
             raise BackupError("DATABASE_LIST_FAILED", "No fue posible listar las bases de datos") from exc
-        return {
-            "sqlProfileId": sql_profile_id,
-            "databases": [str(row[0]) for row in rows],
-        }
+        names = [str(row[0]) for row in rows]
+        result: dict[str, Any] = {"sqlProfileId": sql_profile_id, "databases": names}
+        # El cuerpo del agente está limitado a 256 KB; con catálogos enormes solo van los nombres.
+        if len(names) <= 2000:
+            result["databaseDetails"] = [{"name": name, "sizeBytes": sizes.get(name)} for name in names]
+        return result
+
+    @staticmethod
+    def _data_file_bytes(connection: Any) -> dict[str, int]:
+        """Tamaño de los archivos de datos (sin el log) de cada base; vacío si no hay permiso."""
+        try:
+            rows = connection.execute(
+                "SELECT DB_NAME(database_id), SUM(CAST(size AS bigint)) * 8192 "
+                "FROM sys.master_files WHERE type <> 1 AND database_id > 4 GROUP BY database_id"
+            ).fetchall()
+            return {str(row[0]): int(row[1]) for row in rows if row[0] is not None and row[1]}
+        except Exception as exc:  # noqa: BLE001 - la lista de bases sigue siendo útil
+            _LOGGER.warning("No se pudo leer el tamaño de las bases: %s", type(exc).__name__)
+            return {}
 
     def run_batch(
         self,

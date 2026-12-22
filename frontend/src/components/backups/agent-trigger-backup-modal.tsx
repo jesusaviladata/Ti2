@@ -1,13 +1,18 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, CheckCircle2, Database, Loader2, PackageCheck, Search, Send, X, XCircle } from "lucide-react";
+import { CheckCircle2, Database, Loader2, PackageCheck, Send, X, XCircle } from "lucide-react";
+import { DatabasePicker, type DatabaseOrder } from "@/components/backups/database-picker";
 import { useAgentJob, useAgentProfiles } from "@/hooks/useAgents";
 import { useBackupAgentJob, useBackupStatuses, useTriggerAgentBackup } from "@/hooks/useBackups";
 import { agentsService } from "@/services/agents.service";
+import { databaseDetails } from "@/services/backups.service";
 import { useBackupProgressStore } from "@/store/backup-progress.store";
 import { formatBytes } from "@/lib/utils";
 import type { AgentJob, BackupRecord, BackupType } from "@/types/backup";
+
+/** Límite del backend para un backup manual; los planes se dividen en lotes. */
+const MAX_MANUAL = 100;
 
 interface Props { open: boolean; onClose: () => void; agentId: string | null }
 
@@ -111,9 +116,9 @@ export function AgentTriggerBackupModal({ open, onClose, agentId }: Props) {
   const [destinationProfileId, setDestinationProfileId] = useState("");
   const [backupType, setBackupType] = useState<BackupType>("full");
   const [catalogJobId, setCatalogJobId] = useState<string | null>(null);
-  const catalog = useAgentJob<{ databases: string[] }>(catalogJobId);
+  const catalog = useAgentJob<Record<string, unknown>>(catalogJobId);
   const [selected, setSelected] = useState<string[]>([]);
-  const [search, setSearch] = useState("");
+  const [order, setOrder] = useState<DatabaseOrder>("small");
   const [records, setRecords] = useState<BackupRecord[]>([]);
   const [jobId, setJobId] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
@@ -135,8 +140,9 @@ export function AgentTriggerBackupModal({ open, onClose, agentId }: Props) {
     setCatalogJobId(null); setSelected([]); setRecords([]); setJobId(""); setLocalError(null);
   }, [agentId, sqlProfileId]);
 
-  const databases = catalog.data?.status === "completed" ? catalog.data.result?.databases ?? [] : [];
-  const filtered = useMemo(() => databases.filter((name) => name.toLowerCase().includes(search.toLowerCase())), [databases, search]);
+  const catalogResult = catalog.data?.status === "completed" ? catalog.data.result : null;
+  const databases = useMemo(() => databaseDetails(catalogResult ?? undefined), [catalogResult]);
+  const tooMany = selected.length > MAX_MANUAL;
 
   if (!open) return null;
 
@@ -186,7 +192,7 @@ export function AgentTriggerBackupModal({ open, onClose, agentId }: Props) {
   }
 
   function resetAndClose() {
-    setCatalogJobId(null); setSelected([]); setRecords([]); setJobId(""); setSearch(""); setLocalError(null); trigger.reset(); onClose();
+    setCatalogJobId(null); setSelected([]); setRecords([]); setJobId(""); setLocalError(null); trigger.reset(); onClose();
   }
 
   function moveToBackground() {
@@ -200,7 +206,7 @@ export function AgentTriggerBackupModal({ open, onClose, agentId }: Props) {
         databaseNames,
         startedAt: new Date().toISOString(),
       });
-      setCatalogJobId(null); setSelected([]); setRecords([]); setJobId(""); setSearch(""); onClose();
+      setCatalogJobId(null); setSelected([]); setRecords([]); setJobId(""); onClose();
       return;
     }
     if (jobId || records.length) {
@@ -253,11 +259,12 @@ export function AgentTriggerBackupModal({ open, onClose, agentId }: Props) {
               {directDelivery ? <p className="rounded-[0.625rem] border border-blue-400/20 bg-blue-400/[0.05] px-3 py-2 text-xs text-blue-200/75">SQL Server escribirá el .BAK comprimido directamente en el destino. No se creará ZIP ni temporal local.</p> : null}
               <div>
                 <div className="mb-2 flex items-center justify-between"><p className="text-[10px] uppercase tracking-wider text-crema/35">Bases de datos</p><button type="button" onClick={loadDatabases} disabled={!sqlProfileId || Boolean(catalogJobId && catalog.data && !["completed","failed","cancelled"].includes(catalog.data.status))} className="flex items-center gap-1.5 text-[10px] text-arcilla disabled:opacity-35">{catalogJobId && catalog.data?.status !== "completed" && catalog.data?.status !== "failed" ? <Loader2 size={11} className="animate-spin" /> : <Database size={11} />} Consultar agente</button></div>
-                {databases.length ? <div className="overflow-hidden rounded-[0.75rem] border border-musgo/20"><div className="flex items-center gap-2 border-b border-musgo/15 px-3"><Search size={12} className="text-crema/25" /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Buscar…" className="h-9 flex-1 bg-transparent text-xs text-crema/65 outline-none" /></div><div className="max-h-48 overflow-y-auto p-1">{filtered.map((database) => { const checked = selected.includes(database); return <button type="button" key={database} onClick={() => setSelected(checked ? selected.filter((item) => item !== database) : [...selected, database])} className="flex w-full items-center gap-2 rounded-[0.5rem] px-3 py-2 text-left font-mono text-xs text-crema/60 hover:bg-musgo/10"><span className={checked ? "grid h-3.5 w-3.5 place-items-center rounded-sm bg-arcilla text-carbon" : "h-3.5 w-3.5 rounded-sm border border-musgo/35"}>{checked ? <Check size={9} /> : null}</span>{database}</button>; })}</div></div> : <div className="rounded-[0.75rem] border border-musgo/15 p-4 text-xs text-crema/30">Seleccione una instancia y consulte las bases del agente.</div>}
+                {databases.length ? <DatabasePicker databases={databases} selected={selected} onChange={setSelected} order={order} onOrderChange={setOrder} /> : <div className="rounded-[0.75rem] border border-musgo/15 p-4 text-xs text-crema/30">Seleccione una instancia y consulte las bases del agente.</div>}
               </div>
               {catalog.data?.status === "failed" ? <p className="text-xs text-red-400">{catalog.data.error}</p> : null}
               {localError ? <p className="text-xs text-red-400">{localError}</p> : null}
-              <button type="button" onClick={submit} disabled={!selected.length || trigger.isPending} className="flex h-10 w-full items-center justify-center gap-2 rounded-[0.625rem] bg-arcilla text-xs font-medium text-carbon disabled:opacity-35">{trigger.isPending ? <Loader2 size={13} className="animate-spin" /> : <Database size={13} />} Iniciar {selected.length > 1 ? `${selected.length} backups` : "backup"}</button>
+              {tooMany ? <p className="text-xs text-amber-300">Un backup manual admite hasta {MAX_MANUAL} bases. Para más, usa un plan automático.</p> : null}
+              <button type="button" onClick={submit} disabled={!selected.length || tooMany || trigger.isPending} className="flex h-10 w-full items-center justify-center gap-2 rounded-[0.625rem] bg-arcilla text-xs font-medium text-carbon disabled:opacity-35">{trigger.isPending ? <Loader2 size={13} className="animate-spin" /> : <Database size={13} />} Iniciar {selected.length > 1 ? `${selected.length} backups` : "backup"}</button>
             </div>
           )}
         </div>

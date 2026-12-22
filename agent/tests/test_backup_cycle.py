@@ -431,3 +431,42 @@ def test_sftp_rejects_unexpected_host_key(sftp):
         open_sftp_target({**destination, "hostKeySha256": "SHA256:" + "A" * 43})
     assert rejected.value.code == "SFTP_HOST_KEY_MISMATCH"
     assert SftpTarget.kind == "sftp"
+
+
+# ─────────────── Tamaño de las bases para el panel ───────────────
+class _Catalog:
+    def __init__(self, names, sizes):
+        self.names, self.sizes = names, sizes
+
+    def execute(self, sql):
+        if "sys.databases" in sql:
+            return _Rows([(name,) for name in self.names])
+        assert "sys.master_files" in sql and "type <> 1" in sql  # sin el log
+        if isinstance(self.sizes, Exception):
+            raise self.sizes
+        return _Rows(list(self.sizes.items()))
+
+
+def _list(names, sizes):
+    executor = BackupExecutor(
+        sql_profiles=({"id": "sql"},), connect=lambda _p: contextlib.nullcontext(_Catalog(names, sizes))
+    )
+    return executor.list_databases("sql")
+
+
+def test_database_list_includes_data_size():
+    result = _list(["Chica", "Grande", "SinPermiso"], {"Grande": 250 * 1024**3, "Chica": 8192})
+    assert result["databases"] == ["Chica", "Grande", "SinPermiso"]
+    assert result["databaseDetails"] == [
+        {"name": "Chica", "sizeBytes": 8192},
+        {"name": "Grande", "sizeBytes": 250 * 1024**3},
+        {"name": "SinPermiso", "sizeBytes": None},
+    ]
+
+
+def test_database_list_survives_without_permission_and_stays_small():
+    result = _list(["A"], RuntimeError("permission denied"))
+    assert result["databaseDetails"] == [{"name": "A", "sizeBytes": None}]
+    names = [f"Base_de_datos_con_nombre_largo_{i:05}" for i in range(2000)]
+    assert len(json.dumps(_list(names, dict.fromkeys(names, 10**12)))) < 256 * 1024
+    assert "databaseDetails" not in _list([*names, "una_mas"], {})

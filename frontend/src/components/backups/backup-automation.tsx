@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { CalendarClock, Check, Database, Power, Trash2, X } from "lucide-react";
+import { DatabasePicker, sortDatabases, type DatabaseOrder } from "@/components/backups/database-picker";
 import { Button } from "@/components/ui/button";
 import { SURFACE } from "@/components/ui/page-header";
 import { cn, isAgentModuleDisabled } from "@/lib/utils";
@@ -114,6 +115,21 @@ export function BackupAutomationModal({ open, onClose }: { open: boolean; onClos
   const selectedAgent = useMemo(() => agents.find((item) => item.id === agentId), [agents, agentId]);
   const databases = useAgentDatabases(agentId, profileId, open && !!agentId && !!profileId);
   const create = useCreateAgentBackupPlan();
+  const [databaseNames, setDatabaseNames] = useState<string[]>([]);
+  const [order, setOrder] = useState<DatabaseOrder>("small");
+  const details = databases.data?.databaseDetails;
+
+  // Un plan nuevo empieza con todas las bases, como hasta ahora; se pueden quitar.
+  // Solo se reinicia al abrir o cambiar de instancia, no cuando se refresca la lista.
+  const loadedFor = useRef("");
+  useEffect(() => {
+    const key = `${agentId}|${profileId}`;
+    if (!open) loadedFor.current = "";
+    if (!open || !details || loadedFor.current === key) return;
+    loadedFor.current = key;
+    setDatabaseNames(sortDatabases(details, "small").map((item) => item.name));
+    setOrder("small");
+  }, [open, agentId, profileId, details]);
 
   useEffect(() => {
     if (open && !agentId && agents[0]) setAgentId(agents[0].id);
@@ -134,7 +150,6 @@ export function BackupAutomationModal({ open, onClose }: { open: boolean; onClos
   }, [selectedAgent, profileId]);
 
   if (!open) return null;
-  const databaseNames = databases.data?.databases ?? [];
   const error = (create.error as any)?.response?.data?.error?.message ?? (create.error ? "No se pudo guardar el plan" : "");
 
   function toggleDay(kind: "full" | "differential", day: number) {
@@ -193,11 +208,12 @@ export function BackupAutomationModal({ open, onClose }: { open: boolean; onClos
           <div className="rounded-xl border border-musgo/20 bg-musgo/10 p-4">
             <div className="flex items-center gap-2 text-sm text-crema"><Database size={15} className="text-arcilla" /> Bases incluidas</div>
             {databases.isLoading && <p className="mt-2 font-mono text-xs text-crema/35">Consultando al agente…</p>}
-            {databases.data && (
-              <p className="mt-2 font-mono text-xs text-crema/45">
-                {databaseNames.length} bases encontradas. Se guardarán en lotes automáticos de máximo 100.
-              </p>
-            )}
+            {details?.length ? (
+              <div className="mt-3 space-y-2">
+                <DatabasePicker databases={details} selected={databaseNames} onChange={setDatabaseNames} order={order} onOrderChange={setOrder} />
+                <p className="text-xs text-crema/55">Se respaldan de una en una, en el orden elegido. Puedes crear otro plan para las bases grandes, a otra hora.</p>
+              </div>
+            ) : null}
             {databases.data?.error && <p className="mt-2 text-xs text-red-400">{databases.data.error}</p>}
           </div>
 
