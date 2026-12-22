@@ -84,13 +84,13 @@ export function useCancelAgentReplacement() {
 }
 
 export function useValidateAgentRoot() {
-  return useMutation({ mutationFn: ({ agentId, root }: { agentId: string; root: string }) => agentsService.validateRoot(agentId, root) });
+  return useMutation({ mutationFn: ({ agentId, root, excludeFolders }: { agentId: string; root: string; excludeFolders?: string[] }) => agentsService.validateRoot(agentId, root, excludeFolders) });
 }
 
 export function useSaveAgentConfiguration() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ agentId, ...body }: { agentId: string; name: string; root: string; validationJobId: string; serverId?: string }) =>
+    mutationFn: ({ agentId, ...body }: { agentId: string; name: string; root: string; validationJobId: string; serverId?: string; excludeFolders?: string[] }) =>
       agentsService.saveConfiguration(agentId, body),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: AGENT_KEYS.all }),
   });

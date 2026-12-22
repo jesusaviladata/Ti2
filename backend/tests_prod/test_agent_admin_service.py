@@ -188,6 +188,7 @@ async def test_cleanup_uses_only_the_saved_validated_server_configuration():
         validated_at=datetime.now(timezone.utc),
     )
     admin_repo.servers[str(server.id)] = server
+    agent.agent_version = "0.5.7"
 
     await service.start_cleanup_simulation(
         str(agent.tenant_id),
@@ -199,8 +200,9 @@ async def test_cleanup_uses_only_the_saved_validated_server_configuration():
 
     payload = commands.calls[0]["payload"]
     assert payload["root"] == "D:\\Ipsofactu"
-    assert payload["targetFolders"] == ["Log", "Respuesta"]
-    assert payload["targetFiles"] == ["BD_log.txt"]
+    # Por defecto conserva 30 días y no toca Respuesta, aunque sirva para reconocer la propiedad.
+    assert payload["targetFolders"] == ["Log", "LogSec", "LogsRadian"] and payload["targetFiles"] == ["BD_log.txt"]
+    assert payload["minAgeDays"] == 30 and "Respuesta" in payload["signatureFolders"]
 
 
 @pytest.mark.asyncio

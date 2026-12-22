@@ -11,6 +11,7 @@ from app.core.errors import DomainError
 from app.models.operations import RemoteAgent
 from app.models.user import User
 from app.repositories.agent_admin_repository import AgentAdminRepository
+from app.services.agent_cleanup_scheduler import sync_cleanup_schedule
 from app.services.agent_admin_service import (
     DEFAULT_TARGET_FILES,
     DEFAULT_TARGET_FOLDERS,
@@ -46,6 +47,7 @@ class ValidateRequest(BaseModel):
     target_files: list[str] = Field(
         default_factory=lambda: list(DEFAULT_TARGET_FILES), alias="targetFiles", max_length=20
     )
+    exclude_folders: list[str] = Field(default_factory=list, alias="excludeFolders", max_length=50)
 
     model_config = {"populate_by_name": True, "extra": "forbid"}
 
@@ -311,6 +313,7 @@ async def validate_agent_structure(
         root=body.root,
         target_folders=body.target_folders,
         target_files=body.target_files,
+        exclude_folders=body.exclude_folders,
     )
     await db.commit()
     return {"jobId": str(job.id)}
@@ -429,8 +432,10 @@ async def save_agent_configuration(
         target_files=body.target_files,
         validation_job_id=body.validation_job_id,
         server_id=body.server_id,
+        exclude_folders=body.exclude_folders,
     )
     await db.commit()
+    sync_cleanup_schedule(server)
     return server_payload(server)
 
 

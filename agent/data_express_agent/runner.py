@@ -25,6 +25,7 @@ DESTRUCTIVE_COMMANDS = frozenset(
     {
         "execute_structural_quarantine",
         "execute_structural_direct",
+        "run_structural_cleanup",
         "restore_quarantine_item",
         "purge_quarantine_items",
         "run_backup_batch",
@@ -104,6 +105,7 @@ class AgentRunner:
             "simulate_structural_cleanup": self._simulate_structural_cleanup,
             "execute_structural_quarantine": self._execute_structural_quarantine,
             "execute_structural_direct": self._execute_structural_direct,
+            "run_structural_cleanup": self._run_structural_cleanup,
             "restore_quarantine_item": self._restore_quarantine_item,
             "purge_quarantine_items": self._purge_quarantine_items,
             "apply_connection_profiles": self._apply_connection_profiles,
@@ -257,6 +259,7 @@ class AgentRunner:
             str(payload["root"]),
             target_folders=list(payload.get("targetFolders", [])),
             target_files=list(payload.get("targetFiles", [])),
+            exclude=[str(item) for item in payload.get("excludeFolders", [])],
             progress=progress,
         )
 
@@ -302,6 +305,12 @@ class AgentRunner:
 
     def _execute_structural_direct(self, payload: dict[str, Any], command_id: str):
         return self.cleanup.execute_direct(
+            payload,
+            progress=lambda value: self.client.progress(command_id, value),
+        )
+
+    def _run_structural_cleanup(self, payload: dict[str, Any], command_id: str):
+        return self.cleanup.run_scheduled(
             payload,
             progress=lambda value: self.client.progress(command_id, value),
         )

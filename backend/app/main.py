@@ -16,6 +16,7 @@ from app.api.v1 import access_runtime, backups_runtime, connections, insights
 from app.services.backup_runtime_service import load_backup_schedules
 from app.services.cleanup_scheduler import load_cleanup_schedules
 from app.services.agent_backup_scheduler import load_agent_backup_plans
+from app.services.agent_cleanup_scheduler import load_agent_cleanup_schedules
 
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ async def lifespan(app: FastAPI):
         await load_backup_schedules()
         await load_agent_backup_plans()
         await load_cleanup_schedules()
+        await load_agent_cleanup_schedules()
     except Exception:
         logger.exception("No se pudieron rehidratar las programaciones")
     yield

@@ -17,7 +17,7 @@ from app.models.file_backup import (
     FileBackupRunStatus,
     FileRestoreStatus,
 )
-from app.models.operations import AgentCommand, AgentConnectionProfile, RemoteAgent, RemoteCleanupExecution
+from app.models.operations import AgentCommand, AgentConnectionProfile, RemoteAgent, RemoteCleanupExecution, RemoteServer
 from app.repositories.agent_repository import AgentRepository
 
 
@@ -35,11 +35,15 @@ ALLOWED_COMMAND_TYPES = frozenset(
         "run_backup_batch",
         "retry_backup_delivery",
         "execute_structural_direct",
+        "run_structural_cleanup",
         "apply_connection_profiles",
         "test_connection_profile",
         "discover_agent_environment",
     }
 ) | MANAGED_FILE_COMMAND_TYPES
+
+
+CLEANUP_EXECUTION_COMMANDS = frozenset({"execute_structural_direct", "run_structural_cleanup"})
 
 
 def canonical_json(value: dict[str, Any]) -> bytes:
@@ -222,7 +226,7 @@ class AgentCommandService:
         await self._project_file_complete(command, result, now)
         if command.command_type == "run_backup_batch":
             self._create_backup_success_notification(command, result)
-        elif command.command_type == "execute_structural_direct":
+        elif command.command_type in CLEANUP_EXECUTION_COMMANDS:
             self._create_cleanup_notification(command, result, success=True)
         await self.db.flush()
         return command
@@ -260,7 +264,7 @@ class AgentCommandService:
         await self._project_file_failure(
             command, command.error_code, command.error_message, now
         )
-        if command.command_type == "execute_structural_direct":
+        if command.command_type in CLEANUP_EXECUTION_COMMANDS:
             self._create_cleanup_notification(
                 command,
                 {"errorMessage": command.error_message},
@@ -669,7 +673,7 @@ class AgentCommandService:
     async def _project_cleanup_complete(
         self, command: AgentCommand, result: dict[str, Any], now: datetime
     ) -> None:
-        if command.command_type != "execute_structural_direct" or not command.job_id:
+        if command.command_type not in CLEANUP_EXECUTION_COMMANDS or not command.job_id:
             return
         job = await self.repo.get_background_job(command.job_id)
         if job is None or job.resource_id is None:
@@ -683,13 +687,27 @@ class AgentCommandService:
             return
         failed = int(result.get("failedCount") or 0)
         execution.status = "completed_with_warnings" if failed else "completed"
-        execution.summary = {**dict(execution.summary or {}), **result}
+        execution.summary = {
+            **dict(execution.summary or {}),
+            **{key: value for key, value in result.items() if key != "cleanedProperties"},
+        }
         execution.finished_at = now
+        server = (
+            await self.db.execute(
+                select(RemoteServer).where(RemoteServer.id == execution.server_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if server is not None:
+            from app.services.agent_cleanup_service import mark_cleaned, rule_key
+
+            # Si la regla o la raíz cambiaron mientras limpiaba, "ya limpia" no es cierto.
+            if execution.summary.get("rule") == rule_key(server):
+                mark_cleaned(server, result.get("cleanedProperties"), now)
 
     async def _project_cleanup_failure(
         self, command: AgentCommand, message: str, now: datetime
     ) -> None:
-        if command.command_type != "execute_structural_direct" or not command.job_id:
+        if command.command_type not in CLEANUP_EXECUTION_COMMANDS or not command.job_id:
             return
         job = await self.repo.get_background_job(command.job_id)
         if job is None or job.resource_id is None:
@@ -832,7 +850,11 @@ class AgentCommandService:
                 tenant_id=command.tenant_id,
                 user_id=None,
                 kind="cleanup_success" if success else "cleanup_failed",
-                title="Limpieza de logs completada" if success else "Limpieza de logs fallida",
+                title=(
+                    "Limpieza de logs fallida"
+                    if not success
+                    else "Limpieza de logs incompleta" if result.get("complete") is False else "Limpieza de logs completada"
+                ),
                 message=(
                     f"{deleted} archivo(s) eliminado(s) · {failed} omitido(s)"
                     if success

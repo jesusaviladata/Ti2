@@ -30,9 +30,9 @@ def test_validation_treats_direct_children_as_properties_and_only_reads_core(tmp
     )
 
     assert result["valid"] is True
-    # Solo cuentan como propiedad las carpetas con core; "Hotel Sin Core" ya no se cuenta.
-    assert result["propertiesDetected"] == 2
-    assert result["propertiesWithCore"] == 2
+    # Solo cuentan las carpetas cuyo core tiene la firma completa.
+    assert result["propertiesDetected"] == 1
+    assert result["propertiesWithCore"] == 1
     assert result["propertiesWithoutCore"] == 0
     assert result["propertiesWithWeb"] == 1  # entre las propiedades detectadas
     assert result["targetFolders"] == {"Logs": 1}
@@ -62,7 +62,9 @@ def test_dangerous_or_structural_target_names_are_rejected(tmp_path, target):
 
 def test_validation_progress_is_bounded_and_observable(tmp_path):
     for index in range(25):
-        _make_property(tmp_path, f"Property {index:03}", web=False)
+        core = _make_property(tmp_path, f"Property {index:03}", web=False) / "Core"
+        (core / "Log").mkdir()
+        (core / "LogSec").mkdir()
     progress = []
 
     result = WindowsExplorer().validate_structure(

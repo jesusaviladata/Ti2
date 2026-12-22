@@ -494,6 +494,9 @@ class RemoteServer(TenantRecord, Base):
     config_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     configuration_hash: Mapped[str | None] = mapped_column(String(64))
     validated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Regla de limpieza por agente: ver app.services.agent_cleanup_service.
+    cleanup_settings: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    cleanup_state: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
 
 
 class RemoteStructureValidation(TenantRecord, Base):

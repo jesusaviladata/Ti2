@@ -12,6 +12,13 @@ from app.models.operations import AgentCommand, BackgroundJob, RemoteAgent, Remo
 from app.repositories.agent_admin_repository import AgentAdminRepository
 from app.repositories.agent_repository import AgentRepository
 from app.repositories.cleanup_repository import tenant_uuid
+from app.services.agent_cleanup_service import (
+    command_rule_key,
+    execution_targets,
+    require_rule_support,
+    rule_key,
+    simulation_rule,
+)
 from app.services.agent_command_service import AgentCommandService
 from app.services.backup_origin import create_backup_origin_snapshot
 from app.agent_protocol import (
@@ -19,10 +26,6 @@ from app.agent_protocol import (
     FILE_BACKUP_CAPABILITY,
     MANAGED_FILE_COMMAND_TYPES,
 )
-
-
-FIXED_TARGET_FOLDERS = ["Log", "LogSec", "LogsRadian", "Respuesta"]
-FIXED_TARGET_FILES = ["BD_log.txt"]
 
 
 class AgentOperationService:
@@ -201,10 +204,12 @@ class AgentOperationService:
         return job, records
 
     async def start_cleanup_simulation(
-        self, tenant_id: str, agent_id: str
+        self, tenant_id: str, agent_id: str, *, include_recent: bool = False
     ) -> BackgroundJob:
         agent = await self._agent(tenant_id, agent_id)
         server = await self._configured_server(tenant_id, agent_id)
+        require_rule_support(agent)
+        rule = simulation_rule(server, include_recent=include_recent)
         job = self._job(agent, "agent_cleanup_simulation", server.id)
         await self.db.flush()
         await self.commands.create_command(
@@ -212,10 +217,7 @@ class AgentOperationService:
             agent_id=agent_id,
             command_type="simulate_structural_cleanup",
             payload={
-                "root": server.base_path,
-                "containerFolder": "core",
-                "targetFolders": FIXED_TARGET_FOLDERS,
-                "targetFiles": FIXED_TARGET_FILES,
+                **rule,
                 "configurationHash": server.configuration_hash,
             },
             idempotency_key=f"cleanup-simulation:{job.id}",
@@ -340,6 +342,7 @@ class AgentOperationService:
             simulation_command is None
             or simulation_command.payload.get("configurationHash")
             != server.configuration_hash
+            or command_rule_key(simulation_command.payload) != rule_key(server)
         ):
             raise ConflictError(
                 "La configuración cambió; ejecute una nueva simulación",
@@ -352,14 +355,8 @@ class AgentOperationService:
             user_id=uuid.UUID(user_id) if user_id else None,
             kind="agent_manual",
             status="running",
-            targets=[
-                "core/Log",
-                "core/LogSec",
-                "core/LogsRadian",
-                "core/Respuesta",
-                "core/BD_log.txt",
-            ],
-            summary={"simulationJobId": simulation_job_id, "root": server.base_path},
+            targets=execution_targets(server),
+            summary={"simulationJobId": simulation_job_id, "root": server.base_path, "rule": rule_key(server)},
         )
         self.db.add(execution)
         await self.db.flush()
@@ -372,6 +369,7 @@ class AgentOperationService:
             payload={
                 "simulationId": result["simulationId"],
                 "manifestHash": result["manifestHash"],
+                "continueBatches": True,
             },
             idempotency_key=f"cleanup-execution:{simulation.id}",
             job_id=str(job.id),
