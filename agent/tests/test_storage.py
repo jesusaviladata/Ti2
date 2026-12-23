@@ -42,3 +42,39 @@ def test_unreadable_volume_reports_sanitized_unknown_values():
     assert result["freeBytes"] is None
     assert result["error"] == "No se pudo leer el volumen"
     assert "secret-host" not in result["error"]
+
+
+def test_local_drives_are_reported_without_backup_connections(monkeypatch):
+    from agent.data_express_agent import storage
+
+    monkeypatch.setattr(storage, "fixed_drive_roots", lambda: ["C:\\", "D:\\"])
+    collector = StorageCollector.from_profiles((), ())
+    collector.disk_usage = lambda _root: Usage(1000, 400, 600)
+
+    result = collector.collect()
+
+    assert [item["volumeKey"] for item in result] == ["C:", "D:"]
+    assert all(item["roles"] == [] and item["freeBytes"] == 600 for item in result)
+
+
+def test_new_connections_keep_local_drives_without_duplicates():
+    collector = StorageCollector(
+        [], disk_usage=lambda _root: Usage(1000, 400, 600), label_provider=lambda _root: "",
+        drive_provider=lambda: ["C:\\", "D:\\"],
+    )
+    collector.set_roots(StorageCollector.profile_roots(
+        ({"backupRoot": "d:\\Backups"},), ({"path": r"\\server\share\zip"},)
+    ))
+
+    roles = {item["volumeKey"].casefold(): item["roles"] for item in collector.collect()}
+
+    assert roles == {"c:": [], "d:": ["backup"], r"\\server\share": ["destination"]}
+
+
+def test_volume_count_stays_within_heartbeat_limit():
+    collector = StorageCollector(
+        [(f"\\\\server\\share{index}\\zip", "destination") for index in range(40)],
+        disk_usage=lambda _root: Usage(1000, 400, 600), label_provider=lambda _root: "",
+    )
+
+    assert len(collector.collect()) == 32

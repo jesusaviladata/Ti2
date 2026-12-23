@@ -75,12 +75,14 @@ class AgentRunner:
         self.file_backups = file_backup_executor
         if self.file_backups is not None:
             self.file_backups.destination_profiles = destination_profiles
+        self._cleanup_roots = tuple(getattr(config, "cleanup_roots", ()))
+        self.storage: StorageCollector | None = None
         if health_supervisor is not None:
             self.health = health_supervisor
         else:
-            storage = StorageCollector.from_profiles(
-                getattr(config, "sql_instances", ()),
-                getattr(config, "backup_destinations", ()),
+            self.storage = storage = StorageCollector.from_profiles(
+                sql_profiles,
+                destination_profiles,
                 getattr(config, "cleanup_roots", ()),
             )
             self.health = AgentHealthSupervisor(
@@ -330,6 +332,12 @@ class AgentRunner:
         self.backups.destination_profiles = destination_profiles
         if self.file_backups is not None:
             self.file_backups.destination_profiles = destination_profiles
+        if self.storage is not None:
+            self.storage.set_roots(
+                StorageCollector.profile_roots(
+                    sql_profiles, destination_profiles, self._cleanup_roots
+                )
+            )
         self.health.set_applied_config_revision(int(result["configRevision"]))
         return result
 

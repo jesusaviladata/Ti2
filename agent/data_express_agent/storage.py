@@ -38,6 +38,23 @@ def windows_volume_label(root: str) -> str:
         return ""
 
 
+_DRIVE_FIXED = 3
+MAX_VOLUMES = 32  # Límite del heartbeat en el backend.
+
+
+def fixed_drive_roots() -> list[str]:
+    """Discos locales con letra; excluye CD, USB y unidades de red."""
+    try:
+        kernel32 = ctypes.windll.kernel32
+        mask = int(kernel32.GetLogicalDrives())
+        roots = [f"{chr(65 + index)}:\\" for index in range(26) if mask & (1 << index)]
+        return [
+            root for root in roots if kernel32.GetDriveTypeW(ctypes.c_wchar_p(root)) == _DRIVE_FIXED
+        ]
+    except (AttributeError, OSError):
+        return []
+
+
 class StorageCollector:
     def __init__(
         self,
@@ -46,7 +63,15 @@ class StorageCollector:
         disk_usage: Callable[[str], Any] = shutil.disk_usage,
         label_provider: Callable[[str], str] = windows_volume_label,
         now: Callable[[], datetime] | None = None,
+        drive_provider: Callable[[], list[str]] | None = None,
     ):
+        self.set_roots(roots)
+        self.disk_usage = disk_usage
+        self.label_provider = label_provider
+        self.now = now or (lambda: datetime.now(timezone.utc))
+        self.drive_provider = drive_provider or (lambda: [])
+
+    def set_roots(self, roots: Iterable[tuple[str, str]]) -> None:
         root_items = list(roots)
         grouped: dict[str, set[str]] = {}
         for path, role in root_items:
@@ -57,17 +82,13 @@ class StorageCollector:
             key: {"mountPoint": volume_root(next(path for path, _role in root_items if volume_root(path).casefold() == key)), "roles": roles}
             for key, roles in grouped.items()
         }
-        self.disk_usage = disk_usage
-        self.label_provider = label_provider
-        self.now = now or (lambda: datetime.now(timezone.utc))
 
-    @classmethod
-    def from_profiles(
-        cls,
+    @staticmethod
+    def profile_roots(
         sql_profiles: tuple[dict, ...],
         destination_profiles: tuple[dict, ...],
         cleanup_roots: tuple[str, ...] = (),
-    ) -> "StorageCollector":
+    ) -> list[tuple[str, str]]:
         roots: list[tuple[str, str]] = []
         roots.extend(
             (str(profile.get("backupRoot") or "D:\\"), "backup")
@@ -79,12 +100,28 @@ class StorageCollector:
             if str(profile.get("path") or "").strip()
         )
         roots.extend((root, "cleanup") for root in cleanup_roots)
-        return cls(roots)
+        return roots
+
+    @classmethod
+    def from_profiles(
+        cls,
+        sql_profiles: tuple[dict, ...],
+        destination_profiles: tuple[dict, ...],
+        cleanup_roots: tuple[str, ...] = (),
+    ) -> "StorageCollector":
+        # Los discos locales se reportan aunque aún no haya conexiones de backup.
+        return cls(
+            cls.profile_roots(sql_profiles, destination_profiles, cleanup_roots),
+            drive_provider=fixed_drive_roots,
+        )
 
     def collect(self) -> list[dict[str, Any]]:
         observed_at = self.now().astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
         items = []
-        for item in self.roots.values():
+        volumes = dict(self.roots)
+        for root in self.drive_provider():
+            volumes.setdefault(root.casefold(), {"mountPoint": root, "roles": set()})
+        for item in list(volumes.values())[:MAX_VOLUMES]:
             mount_point = item["mountPoint"]
             payload = {
                 "volumeKey": mount_point.rstrip("\\/") or mount_point,
