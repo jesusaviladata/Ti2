@@ -216,7 +216,7 @@ class AgentCleanupSettingsService:
         server = await self._server(tenant_id, agent_id)
         rows = (
             await self.db.execute(
-                select(RemoteCleanupExecution, BackgroundJob.status)
+                select(RemoteCleanupExecution, BackgroundJob)
                 .outerjoin(BackgroundJob, BackgroundJob.resource_id == RemoteCleanupExecution.id)
                 .where(
                     RemoteCleanupExecution.tenant_id == tenant_uuid(tenant_id),
@@ -226,7 +226,23 @@ class AgentCleanupSettingsService:
                 .limit(limit)
             )
         ).all()
-        return [serialize_execution(item, job_status) for item, job_status in rows]
+        return [
+            {**serialize_execution(item, job.status if job else None), "job": serialize_job(job)}
+            for item, job in rows
+        ]
+
+
+def serialize_job(job: BackgroundJob | None) -> dict[str, Any] | None:
+    """Avance de una limpieza en curso, para mostrarlo aunque se recargue el panel."""
+    if job is None:
+        return None
+    return {
+        "id": str(job.id),
+        "phase": job.phase,
+        "processedUnits": job.processed_units,
+        "totalUnits": job.total_units,
+        "foundCount": job.found_count,
+    }
 
 
 def serialize_execution(

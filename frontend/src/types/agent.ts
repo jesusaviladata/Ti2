@@ -30,6 +30,7 @@ export interface AgentCleanupExecution {
   complete: boolean | null;
   error: string | null;
   byProperty: { path: string; files: number; bytes: number; failed: number }[];
+  job: { id: string; phase: string; processedUnits: number; totalUnits: number; foundCount: number } | null;
 }
 
 export interface AgentConfiguration {

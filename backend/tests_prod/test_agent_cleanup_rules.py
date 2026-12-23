@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.core.errors import ConflictError, DomainError
-from app.models.operations import Notification, RemoteAgent, RemoteCleanupExecution, RemoteServer
+from app.models.operations import BackgroundJob, Notification, RemoteAgent, RemoteCleanupExecution, RemoteServer
 from app.services import agent_cleanup_scheduler as scheduling
 from app.services.agent_cleanup_service import (
     AgentCleanupSettingsService,
@@ -16,6 +16,7 @@ from app.services.agent_cleanup_service import (
     public_settings,
     require_rule_support,
     serialize_execution,
+    serialize_job,
     simulation_rule,
 )
 
@@ -166,6 +167,38 @@ def test_execution_never_picked_up_is_shown_as_expired():
     )
     assert serialize_execution(item, "queued")["status"] == "expired"
     assert serialize_execution(item, "running")["status"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_history_exposes_live_progress_so_the_panel_can_resume():
+    target = server()
+    item = RemoteCleanupExecution(
+        id=uuid.uuid4(), kind="agent_manual", status="running", targets=[], summary={}, started_at=NOW
+    )
+    job = BackgroundJob(
+        id=uuid.uuid4(), kind="agent_cleanup", status="running", phase="deleting_logs",
+        processed_units=50, total_units=200, found_count=48,
+    )
+
+    class Rows:
+        def all(self):
+            return [(item, job), (item, None)]
+
+    class HistoryDb:
+        async def execute(self, *_a):
+            return Rows()
+
+    class Admin:
+        async def get_server_for_agent(self, *_a):
+            return target
+
+    live, orphan = await AgentCleanupSettingsService(HistoryDb(), admin_repo=Admin()).executions(
+        str(target.tenant_id), str(target.agent_id)
+    )
+    assert live["job"] == {
+        "id": str(job.id), "phase": "deleting_logs", "processedUnits": 50, "totalUnits": 200, "foundCount": 48
+    }
+    assert live["status"] == "running" and orphan["job"] is None and serialize_job(None) is None
 
 
 class Result:

@@ -25,6 +25,6 @@ export function useCleanupExecutions(agentId: string | null) {
     queryKey: ["agent-cleanup-executions", agentId],
     queryFn: () => agentCleanupService.executions(agentId!),
     enabled: Boolean(agentId),
-    refetchInterval: 30_000,
+    refetchInterval: (query) => (query.state.data?.items.some((item) => item.status === "running") ? 5_000 : 30_000),
   });
 }
