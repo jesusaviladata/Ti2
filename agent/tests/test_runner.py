@@ -232,3 +232,22 @@ def test_long_backup_does_not_block_busy_heartbeats(tmp_path):
     assert len(client.heartbeats) >= 3
     assert any(item["health"]["status"] == "busy" for item in client.heartbeats)
     assert client.closed is True
+
+
+def test_new_connections_update_reported_volumes_without_restart(tmp_path):
+    class FakeStore:
+        def apply(self, payload):
+            return {"configRevision": payload["configRevision"]}
+
+        def runtime_profiles(self):
+            return ({"backupRoot": "E:\\Backups"},), ()
+
+    runner = AgentRunner(
+        FakeClient(), ExecutionJournal(tmp_path / "journal.json"), explorer=FakeExplorer()
+    )
+    runner.profile_store = FakeStore()
+    assert "e:\\" not in runner.storage.roots
+
+    runner._apply_connection_profiles({"configRevision": 2}, "command")
+
+    assert runner.storage.roots["e:\\"]["roles"] == {"backup"}

@@ -5,11 +5,11 @@ VSVersionInfo(
     StringFileInfo([StringTable('040904B0', [
       StringStruct('CompanyName', 'Data Express'),
       StringStruct('FileDescription', 'Data Express Agent'),
-      StringStruct('FileVersion', '0.5.7'),
+      StringStruct('FileVersion', '0.5.8'),
       StringStruct('InternalName', 'DataExpressAgent'),
       StringStruct('OriginalFilename', 'DataExpressAgent.exe'),
       StringStruct('ProductName', 'Data Express Agent'),
-      StringStruct('ProductVersion', '0.5.7')
+      StringStruct('ProductVersion', '0.5.8')
     ])]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
   ]
