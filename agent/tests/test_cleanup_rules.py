@@ -174,3 +174,69 @@ def test_validation_returns_full_list_exclusions_and_where_time_goes(tmp_path):
     assert {"name": "FTP", "scanned": 41} in result["topFolders"]
     without = explorer.validate_structure(str(tmp_path), target_folders=FOLDERS, target_files=FILES, exclude=["ftp", "Grupo/Hotel000"])
     assert "FTP" not in {item["name"] for item in without["topFolders"]} and len(without["propertyPaths"]) == 319
+
+
+def _junction(link: Path, target: Path) -> None:
+    import subprocess
+
+    if subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True).returncode:
+        pytest.skip("sin permiso para crear enlaces")
+
+
+def test_links_inside_a_log_folder_are_never_followed(tmp_path):
+    root = tmp_path / "D"
+    core = _property(root, "A")
+    outside = _file(tmp_path / "ajeno" / "importante.log")
+    _junction(core / "Log" / "enlace", outside.parent)
+    nested = _file(core / "Log" / "2025" / "enero" / "viejo.log")
+    executor = _executor(tmp_path)
+    simulation = executor.simulate(_payload(root, minAgeDays=30))
+    assert simulation["eligibleCount"] == 3
+    _execute(executor, simulation)
+    assert outside.exists() and not nested.exists()
+
+
+def test_folder_replaced_by_a_link_after_simulating_is_not_touched(tmp_path):
+    root = tmp_path / "D"
+    core = _property(root, "A", logs=1)
+    executor = _executor(tmp_path)
+    simulation = executor.simulate(_payload(root, minAgeDays=30))
+    # Mismo nombre, tamaño y fecha, pero la carpeta ahora apunta fuera de la raíz.
+    moved = tmp_path / "ajeno"
+    (core / "Log").rename(moved)
+    _junction(core / "Log", moved)
+    result = _execute(executor, simulation)
+    assert result["deletedCount"] == 0 and result["failedCount"] == 1
+    assert (moved / "viejo0.log").exists()
+
+
+def test_next_batch_continues_where_the_previous_one_stopped(tmp_path, monkeypatch):
+    root = tmp_path / "D"
+    names = [f"P{index}" for index in range(6)]
+    for name in names:
+        _property(root, name, logs=4)
+    executor = _executor(tmp_path, max_candidates=4)
+    simulation = executor.simulate(_payload(root, minAgeDays=30, properties=names))
+    visited = []
+    real = executor._container_path
+    monkeypatch.setattr(executor, "_container_path", lambda path, container: visited.append(path.name) or real(path, container))
+    result = _execute(executor, simulation, continueBatches=True)
+    assert result["deletedCount"] == 24 and result["complete"] is True and result["cleanedProperties"] == names
+    assert max(visited.count(name) for name in names) <= 2  # antes, P0 se revisaba en cada lote
+
+
+def test_background_priority_is_restored_even_after_an_error():
+    import ctypes
+
+    from agent.data_express_agent.cleanup import background_priority
+
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.GetCurrentThread.restype = ctypes.c_void_p
+    kernel32.GetThreadPriority.argtypes = [ctypes.c_void_p]
+    priority = lambda: kernel32.GetThreadPriority(kernel32.GetCurrentThread())  # noqa: E731
+    before = priority()
+    with pytest.raises(RuntimeError):
+        with background_priority():
+            assert priority() < before
+            raise RuntimeError
+    assert priority() == before
