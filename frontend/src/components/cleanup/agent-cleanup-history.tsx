@@ -28,8 +28,13 @@ export function AgentCleanupHistory({ agentId }: { agentId: string | null }) {
                   <span className={color}>{label}</span>
                 </div>
                 <p className="mt-1 leading-relaxed text-crema/60">
-                  {item.kind === "scheduled" ? "Programada" : "Manual"} · {item.deletedCount.toLocaleString("es")} archivos · {formatBytes(item.bytesDeleted)}{item.failedCount ? ` · ${item.failedCount.toLocaleString("es")} sin borrar` : ""}
+                  {item.kind === "scheduled" ? "Programada" : "Manual"} · {item.status === "running" ? "el total liberado aparece al terminar" : `${item.deletedCount.toLocaleString("es")} archivos · ${formatBytes(item.bytesDeleted)}`}{item.failedCount ? ` · ${item.failedCount.toLocaleString("es")} sin borrar` : ""}
                 </p>
+                {item.status === "running" && item.job && item.job.totalUnits > 0 ? (
+                  <p className="mt-1 tabular-nums leading-relaxed text-crema/60">
+                    {item.job.phase === "deleting_logs" ? "Revisados para eliminar" : "Propiedades contadas"}: {item.job.processedUnits.toLocaleString("es")} de {item.job.totalUnits.toLocaleString("es")}
+                  </p>
+                ) : null}
                 {item.error ? <p className="mt-1 leading-relaxed text-red-400">{item.error}</p> : null}
                 {item.byProperty.length ? (
                   <details className="mt-1">
