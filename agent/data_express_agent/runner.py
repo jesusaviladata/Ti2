@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .backup import BackupError, BackupExecutor
 from .client import AgentClient, AgentClientError
-from .cleanup import CleanupError, StructuralCleanupExecutor
+from .cleanup import background_priority, CleanupError, StructuralCleanupExecutor
 from .explorer import ExplorerError, WindowsExplorer
 from .health import AgentHealthSupervisor
 from .journal import ExecutionJournal
@@ -294,10 +294,11 @@ class AgentRunner:
         )
 
     def _simulate_structural_cleanup(self, payload: dict[str, Any], command_id: str):
-        return self.cleanup.simulate(
-            payload,
-            progress=lambda value: self.client.progress(command_id, value),
-        )
+        with background_priority():
+            return self.cleanup.simulate(
+                payload,
+                progress=lambda value: self.client.progress(command_id, value),
+            )
 
     def _execute_structural_quarantine(self, payload: dict[str, Any], command_id: str):
         return self.cleanup.execute_quarantine(
@@ -306,16 +307,18 @@ class AgentRunner:
         )
 
     def _execute_structural_direct(self, payload: dict[str, Any], command_id: str):
-        return self.cleanup.execute_direct(
-            payload,
-            progress=lambda value: self.client.progress(command_id, value),
-        )
+        with background_priority():
+            return self.cleanup.execute_direct(
+                payload,
+                progress=lambda value: self.client.progress(command_id, value),
+            )
 
     def _run_structural_cleanup(self, payload: dict[str, Any], command_id: str):
-        return self.cleanup.run_scheduled(
-            payload,
-            progress=lambda value: self.client.progress(command_id, value),
-        )
+        with background_priority():
+            return self.cleanup.run_scheduled(
+                payload,
+                progress=lambda value: self.client.progress(command_id, value),
+            )
 
     def _restore_quarantine_item(self, payload: dict[str, Any], _command_id: str):
         return self.cleanup.restore(payload)

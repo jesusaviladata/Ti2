@@ -1,21 +1,24 @@
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import logging
 import os
 import re
 import shutil
+import stat as stat_module
 import time
 import uuid
 from bisect import bisect_right
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from .property_discovery import discover_properties, is_system_drive_root, resolve_known_properties
-from .explorer import _is_reparse_point, _safe_directory, _safe_target_name
+from .explorer import _REPARSE_POINT, _is_reparse_point, _safe_directory, _safe_target_name
 
 
 ProgressCallback = Callable[[dict[str, Any]], None]
@@ -80,6 +83,54 @@ def _inside(path: Path, root: Path) -> bool:
         return True
     except (OSError, ValueError, RuntimeError):
         return False
+
+
+def _regular_file(path: Path) -> os.stat_result | None:
+    try:
+        value = path.lstat()
+    except OSError:
+        return None
+    return value if stat_module.S_ISREG(value.st_mode) else None
+
+
+class _FolderGuard:
+    """Comprueba que la carpeta siga dentro de la raíz; repite la consulta cada segundo."""
+
+    def __init__(self, root: Path, seconds: float = 1.0):
+        self.root = root
+        self.seconds = seconds
+        self.folder: Path | None = None
+        self.allowed = False
+        self.checked = 0.0
+
+    def allows(self, folder: Path) -> bool:
+        now = time.monotonic()
+        if folder != self.folder or now - self.checked >= self.seconds:
+            self.folder, self.checked = folder, now
+            self.allowed = _inside(folder, self.root)
+        return self.allowed
+
+
+_BACKGROUND_BEGIN = 0x00010000
+_BACKGROUND_END = 0x00020000
+
+
+@contextmanager
+def background_priority() -> Iterator[None]:
+    """Baja la prioridad de disco y CPU solo de este hilo; el heartbeat sigue normal."""
+    active = False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.GetCurrentThread.restype = ctypes.c_void_p
+        kernel32.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        active = bool(kernel32.SetThreadPriority(kernel32.GetCurrentThread(), _BACKGROUND_BEGIN))
+    except (AttributeError, OSError):
+        pass
+    try:
+        yield
+    finally:
+        if active:
+            kernel32.SetThreadPriority(kernel32.GetCurrentThread(), _BACKGROUND_END)
 
 
 class StructuralCleanupExecutor:
@@ -263,6 +314,8 @@ class StructuralCleanupExecutor:
         names = [str(item) for item in (rule or {}).get("properties", [])]
         prefixes = sorted(names, key=len, reverse=True)
         starts: list[tuple[int, str]] | None = None
+        folders = _FolderGuard(root)
+        first = 0
 
         while True:
             rounds += 1
@@ -279,10 +332,9 @@ class StructuralCleanupExecutor:
                 entry = stats.setdefault(owner, {"files": 0, "bytes": 0, "failed": 0})
                 source = Path(str(item["path"]))
                 try:
-                    if not _inside(source, root) or not source.is_file() or source.is_symlink():
-                        raise OSError("source changed")
-                    stat = source.stat()
-                    if stat.st_size != size or stat.st_mtime_ns != int(item["mtimeNs"]):
+                    # Consulta fresca justo antes de borrar: nunca se confía solo en la lista.
+                    stat = _regular_file(source) if folders.allows(source.parent) else None
+                    if stat is None or stat.st_size != size or stat.st_mtime_ns != int(item["mtimeNs"]):
                         raise OSError("source changed")
                     source.unlink()
                     deleted += 1
@@ -301,7 +353,9 @@ class StructuralCleanupExecutor:
                 )
             if not (keep_going and more and round_deleted):
                 break
-            candidates, _protected, starts, _recent = self._scan(root, rule, failed, report)
+            if candidates and owner in names:
+                first = names.index(owner)  # las anteriores ya se vaciaron en estos lotes
+            candidates, _protected, starts, _recent = self._scan(root, rule, failed, report, first)
             more = len(candidates) >= self.max_candidates
             if not candidates:
                 break
@@ -350,30 +404,30 @@ class StructuralCleanupExecutor:
         return {**result, **{key: simulation[key] for key in keep}}
 
     def _scan(
-        self, root: Path, rule: dict[str, Any], skip: set[str], report: _Reporter
+        self, root: Path, rule: dict[str, Any], skip: set[str], report: _Reporter, first: int = 0
     ) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[tuple[int, str]], int]:
-        """Reúne candidatos en orden de propiedad. ``starts`` marca dónde empieza cada una."""
+        """Reúne candidatos en orden de propiedad. ``starts`` marca dónde empieza cada una.
+
+        ``first`` permite continuar en la propiedad donde se llenó el lote anterior.
+        """
         candidates: list[dict[str, Any]] = []
         protected: list[dict[str, str]] = []
         starts: list[tuple[int, str]] = []
         filters = {"cutoff": rule.get("cutoffNs"), "skip": skip, "recent": 0}
         names = rule["properties"]
-        for index, relative in enumerate(names, start=1):
+        for index, relative in enumerate(names[first:], start=first + 1):
             starts.append((len(candidates), relative))
             core = self._container_path(root / relative, rule["containerFolder"])
             if core is not None:
                 for folder_name in rule["targetFolders"]:
                     folder = core / folder_name
-                    if folder.is_dir() and not _is_reparse_point(folder):
+                    if folder.is_dir() and not _is_reparse_point(folder) and _inside(folder, root):
                         self._collect_files(folder, root, candidates, protected, filters)
                 for file_name in rule["targetFiles"]:
                     file_path = core / file_name
-                    if (
-                        len(candidates) < self.max_candidates
-                        and file_path.is_file()
-                        and not file_path.is_symlink()
-                    ):
-                        self._append_candidate(file_path, root, candidates, protected, filters)
+                    stat = _regular_file(file_path)
+                    if stat is not None and len(candidates) < self.max_candidates and _inside(file_path, root):
+                        self._append_candidate(file_path, root, candidates, protected, filters, stat)
             report(
                 {
                     "phase": "simulating_cleanup",
@@ -527,17 +581,37 @@ class StructuralCleanupExecutor:
         protected: list[dict[str, str]],
         filters: dict[str, Any],
     ) -> None:
-        for current, directory_names, file_names in os.walk(folder, followlinks=False):
-            current_path = Path(current)
-            directory_names[:] = [
-                name
-                for name in sorted(directory_names, key=str.casefold)
-                if not _is_reparse_point(current_path / name)
-            ]
-            for file_name in sorted(file_names, key=str.casefold):
-                if len(candidates) >= self.max_candidates:
-                    return
-                self._append_candidate(current_path / file_name, root, candidates, protected, filters)
+        # El listado de Windows ya trae tamaño, fecha y atributos: no hace falta otra
+        # consulta por archivo. No se entra en enlaces, así que todo queda bajo ``folder``.
+        if len(candidates) >= self.max_candidates:
+            return
+        try:
+            with os.scandir(folder) as iterator:
+                entries = sorted(iterator, key=lambda entry: entry.name.casefold())
+        except OSError:
+            return
+        directories: list[os.DirEntry[str]] = []
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    directories.append(entry)
+                    continue
+                if entry.is_symlink():
+                    continue
+                stat = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if len(candidates) >= self.max_candidates:
+                return
+            self._append_candidate(Path(entry.path), root, candidates, protected, filters, stat)
+        for entry in directories:
+            try:
+                attributes = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+            except OSError:
+                continue
+            if attributes & _REPARSE_POINT or entry.is_symlink():
+                continue
+            self._collect_files(Path(entry.path), root, candidates, protected, filters)
 
     @staticmethod
     def _append_candidate(
@@ -546,15 +620,10 @@ class StructuralCleanupExecutor:
         candidates: list[dict[str, Any]],
         protected: list[dict[str, str]],
         filters: dict[str, Any],
+        stat: os.stat_result,
     ) -> None:
-        if path.is_symlink() or not _inside(path, root):
-            return
         if path.suffix.casefold() in _PROTECTED_EXTENSIONS:
             protected.append({"path": str(path), "reason": "protected_extension"})
-            return
-        try:
-            stat = path.stat()
-        except OSError:
             return
         if filters["cutoff"] is not None and stat.st_mtime_ns > filters["cutoff"]:
             filters["recent"] += 1
